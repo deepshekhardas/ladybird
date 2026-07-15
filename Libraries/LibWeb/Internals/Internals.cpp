@@ -61,6 +61,7 @@
 #include <LibWeb/Painting/DisplayListResourceStorage.h>
 #include <LibWeb/Painting/Paintable.h>
 #include <LibWeb/Painting/ViewportPaintable.h>
+#include <LibWeb/TreeNode.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 
@@ -852,6 +853,11 @@ WebIDL::ExceptionOr<void> Internals::set_environments_top_level_url(Utf16String 
     auto url_utf8 = TRY_OR_THROW_OOM(vm(), url.utf16_view().to_utf8());
     HTML::principal_realm_settings_object(realm).top_level_creation_url = URL::Parser::basic_parse(url_utf8);
     return {};
+}
+
+u64 Internals::child_list_walk_steps()
+{
+    return g_child_list_walk_steps;
 }
 
 JS::Object* Internals::get_style_invalidation_counters()

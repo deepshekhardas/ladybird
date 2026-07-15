@@ -128,6 +128,9 @@ interface Internals {
 
     undefined clearElement(HTMLElement element);
 
+    // Returns the cumulative number of sibling hops performed by the TreeNode child_count/child_at_index helpers.
+    unsigned long long childListWalkSteps();
+
     // Returns a snapshot of the style-invalidation and recomputation counters for the current document.
     // Keys include hasAncestorWalkInvocations, hasInvalidationRuleCacheBuilds,
     // styleInvalidations, elementStyleRecomputations, and elementStyleNoopRecomputations.
