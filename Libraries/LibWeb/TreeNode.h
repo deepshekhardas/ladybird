@@ -9,6 +9,7 @@
 #include <AK/Assertions.h>
 #include <AK/IterationDecision.h>
 #include <AK/TypeCasts.h>
+#include <AK/Types.h>
 #include <LibGC/Ptr.h>
 #include <LibJS/Heap/Cell.h>
 #include <LibWeb/Forward.h>
@@ -46,6 +47,9 @@ TraversalDecision traverse_preorder(T root, Callback callback)
     }
     return TraversalDecision::Continue;
 }
+
+// Test-only counter: cumulative number of sibling hops performed by child_count() and child_at_index() helpers.
+extern WEB_API u64 g_child_list_walk_steps;
 
 template<typename T>
 class WEB_API TreeNode {
@@ -142,6 +146,7 @@ public:
         size_t count = 0;
         for (auto* child = first_child(); child; child = child->next_sibling())
             ++count;
+        g_child_list_walk_steps += count;
         return count;
     }
 
@@ -149,10 +154,13 @@ public:
     {
         size_t count = 0;
         for (auto* child = first_child(); child; child = child->next_sibling()) {
-            if (count == index)
+            if (count == index) {
+                g_child_list_walk_steps += count;
                 return child;
+            }
             ++count;
         }
+        g_child_list_walk_steps += count;
         return nullptr;
     }
 

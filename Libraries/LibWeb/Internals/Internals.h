@@ -140,6 +140,7 @@ public:
     void clear_element(HTML::HTMLElement&);
     WebIDL::ExceptionOr<void> set_environments_top_level_url(Utf16String const& url);
 
+    u64 child_list_walk_steps();
     JS::Object* get_style_invalidation_counters();
     void reset_style_invalidation_counters();
     void update_style();
