@@ -12,6 +12,7 @@
 #include <AK/kmalloc.h>
 #include <LibGfx/Path.h>
 #include <LibGfx/Point.h>
+#include <LibWeb/Layout/AbsposLayoutInputs.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LineBox.h>
 #include <LibWeb/Painting/Paintable.h>
@@ -27,35 +28,6 @@ enum class SizeConstraint {
 
 class AvailableSize;
 class AvailableSpace;
-
-// https://www.w3.org/TR/css-position-3/#static-position-rectangle
-struct StaticPositionRect {
-    enum class Alignment {
-        Start,
-        Center,
-        End,
-    };
-
-    CSSPixelRect rect;
-    Alignment horizontal_alignment { Alignment::Start };
-    Alignment vertical_alignment { Alignment::Start };
-
-    CSSPixelPoint aligned_position_for_box_with_size(CSSPixelSize const& size) const
-    {
-        CSSPixelPoint position = rect.location();
-        if (horizontal_alignment == Alignment::Center)
-            position.set_x(position.x() + (rect.width() - size.width()) / 2);
-        else if (horizontal_alignment == Alignment::End)
-            position.set_x(position.x() + rect.width() - size.width());
-
-        if (vertical_alignment == Alignment::Center)
-            position.set_y(position.y() + (rect.height() - size.height()) / 2);
-        else if (vertical_alignment == Alignment::End)
-            position.set_y(position.y() + rect.height() - size.height());
-
-        return position;
-    }
-};
 
 // Sparse, index-based container using two-level page tables.
 // Layout state is throwaway — rebuilt on every layout pass — so a
@@ -98,18 +70,6 @@ public:
         return page->entries[index & PageMask];
     }
 
-    void remove(u32 index)
-    {
-        auto page_index = index >> PageBits;
-        if (page_index >= m_pages.size())
-            return;
-        auto& page = m_pages[page_index];
-        if (!page)
-            return;
-        // NB: The entry is only unlinked here; its destructor runs when the allocator is destroyed.
-        page->entries[index & PageMask] = nullptr;
-    }
-
     T& allocate(u32 index)
     {
         auto page_index = index >> PageBits;
@@ -119,10 +79,7 @@ public:
         if (!page)
             page = make<Page>();
         auto& entry = page->entries[index & PageMask];
-        if (entry) {
-            *entry = T {};
-            return *entry;
-        }
+        VERIFY(!entry);
         entry = m_allocator.allocate();
         VERIFY(entry);
         return *entry;
@@ -212,6 +169,8 @@ struct LayoutState {
         CSSPixels inset_bottom { 0 };
 
         Vector<LineBox> line_boxes;
+
+        Vector<Painting::InlineBoxPiece> inline_box_pieces;
 
         // Baselines of this box's in-flow content, relative to the box's content-box top edge.
         // Populated eagerly by the formatting context that lays out this box's children.
@@ -316,6 +275,14 @@ struct LayoutState {
             return move(m_rare->flex_layout_data);
         }
 
+        void set_abspos_layout_inputs(AbsposLayoutInputs abspos_layout_inputs) { ensure_rare_data().abspos_layout_inputs = move(abspos_layout_inputs); }
+        AbsposLayoutInputs const* abspos_layout_inputs() const
+        {
+            if (!m_rare || !m_rare->abspos_layout_inputs.has_value())
+                return nullptr;
+            return &*m_rare->abspos_layout_inputs;
+        }
+
     private:
         friend struct LayoutState;
         friend class FormattingContext;
@@ -348,6 +315,7 @@ struct LayoutState {
                 , grid_template_rows(other.grid_template_rows)
                 , override_borders_data(other.override_borders_data)
                 , computed_svg_transforms(other.computed_svg_transforms)
+                , abspos_layout_inputs(other.abspos_layout_inputs)
             {
                 if (other.grid_layout_data)
                     grid_layout_data = make<GridLayoutData>(*other.grid_layout_data);
@@ -364,6 +332,7 @@ struct LayoutState {
             RefPtr<CSS::GridTrackSizeListStyleValue const> grid_template_rows;
             Optional<Painting::Paintable::BordersDataWithElementKind> override_borders_data;
             Optional<Painting::SVGGraphicsPaintable::ComputedTransforms> computed_svg_transforms;
+            Optional<AbsposLayoutInputs> abspos_layout_inputs;
         };
 
         RareData& ensure_rare_data()
@@ -387,12 +356,22 @@ struct LayoutState {
         OwnPtr<RareData> m_rare;
     };
 
+    enum class Purpose : u8 {
+        Commit,      // Results will be committed (full layout, or a partial relayout of a subtree).
+        Measurement, // Throwaway state; only scalar measurements are read back, nothing is committed.
+    };
+
     LayoutState() = default;
-    explicit LayoutState(NodeWithStyle const& subtree_root);
+    LayoutState(NodeWithStyle const& subtree_root, Purpose);
     ~LayoutState();
 
-    // Commits the used values produced by layout and builds a paintable tree.
+    bool is_for_measurement() const { return m_purpose == Purpose::Measurement; }
+
+    // Commits the used values produced by layout and builds a paintable tree. The overload
+    // taking a paintable to replace splices the rebuilt paint subtree in at that paintable's
+    // position; the plain overload replaces the root's own paintable when there is one.
     void commit(Box& root);
+    void commit(Box& root, Painting::Paintable& paintable_to_replace);
 
     void ensure_capacity(u32 node_count);
 
@@ -404,12 +383,7 @@ struct LayoutState {
 
     UsedValues& create(NodeWithStyle const&, Optional<CSSPixels> percentage_basis_width, Optional<CSSPixels> percentage_basis_height);
 
-    // Discards used values created for the descendants of `root` by an earlier layout pass, so an
-    // intentional second layout of the subtree can create them anew.
-    void discard_used_values_for_descendants(Box const& root);
-
     UsedValues& populate_from_paintable(NodeWithStyle const&, Painting::Paintable const&);
-    UsedValues& populate_node_from(LayoutState const& source, NodeWithStyle const& node);
 
     UsedValues const* try_get(NodeWithStyle const&) const;
     UsedValues* try_get_mutable(NodeWithStyle const&);
@@ -433,6 +407,9 @@ private:
 
     PagedStore<UsedValues> m_used_values_store;
     Layout::NodeWithStyle const* m_subtree_root { nullptr };
+    void commit_used_values_and_build_paint_tree(Box& root, RefPtr<Painting::Paintable> parent_paintable, RefPtr<Painting::Paintable> insert_before_paintable);
+
+    Purpose m_purpose { Purpose::Commit };
     bool m_should_collect_devtools_layout_data { false };
     HashMap<Box const*, Vector<ContainedAbsposChild>> m_contained_abspos_children;
 };

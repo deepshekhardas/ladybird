@@ -23,13 +23,16 @@ class PaintableWithLines;
 
 class WEB_API PaintableFragment {
 public:
-    PaintableFragment(PaintableWithLines const&, Layout::LineBoxFragment const&, LineBoxData);
+    PaintableFragment(PaintableWithLines const&, Layout::LineBoxFragment const&, u32 line_index);
 
     Layout::Node const& layout_node() const
     {
         VERIFY(m_layout_node);
         return *m_layout_node;
     }
+    bool has_layout_node() const { return !!m_layout_node; }
+    // For in-place layout tree updates that replace the referenced node.
+    void set_layout_node(Layout::Node const& layout_node) { m_layout_node = layout_node; }
     PaintableWithLines const& paintable_with_lines() const
     {
         VERIFY(m_paintable_with_lines);
@@ -66,7 +69,7 @@ public:
     CSSPixelPoint offset() const { return m_offset; }
     void set_offset(CSSPixelPoint offset) { m_offset = offset; }
     CSSPixelSize size() const { return m_size; }
-    LineBoxData const& line_box_data() const { return m_line_box_data; }
+    u32 line_index() const { return m_line_index; }
 
     Vector<ShadowData> const& shadows() const { return m_shadows; }
     void set_shadows(Vector<ShadowData>&& shadows) { m_shadows = shadows; }
@@ -123,7 +126,7 @@ private:
     WeakPtr<PaintableWithLines const> m_paintable_with_lines;
     CSSPixelPoint m_offset;
     CSSPixelSize m_size;
-    LineBoxData m_line_box_data;
+    u32 m_line_index { 0 };
     size_t m_start_offset { 0 };
     size_t m_length_in_code_units { 0 };
     size_t m_dom_start_offset_in_node { 0 };

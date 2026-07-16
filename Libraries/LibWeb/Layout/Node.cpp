@@ -30,7 +30,6 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Dump.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -39,12 +38,12 @@
 #include <LibWeb/Layout/ImageBox.h>
 #include <LibWeb/Layout/InlineNode.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/SVGSVGBox.h>
 #include <LibWeb/Layout/TableWrapper.h>
 #include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/Paintable.h>
+#include <LibWeb/Painting/PaintableWithLines.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
 #include <LibWeb/SVG/SVGForeignObjectElement.h>
@@ -64,13 +63,13 @@ Node::Node(DOM::Document& document, DOM::Node* node, AttachToDOMNode attach_to_d
 
 Node::~Node()
 {
-    for (auto& paintable : m_paintable)
-        paintable->detach_from_layout_node({});
+    if (m_paintable)
+        m_paintable->detach_from_layout_node({});
 }
 
 static void invalidate_paint_caches(Node& node)
 {
-    for (auto& paintable : node.paintables())
+    if (auto paintable = node.paintable())
         paintable->invalidate_paint_cache();
 }
 
@@ -206,6 +205,11 @@ bool Node::establishes_a_fixed_positioning_containing_block() const
     if (!is<Box>(*this))
         return false;
 
+    // https://github.com/w3c/fxtf-drafts/issues/307#issuecomment-499612420
+    // foreignObject establishes a containing block for absolutely and fixed positioned elements.
+    if (is_svg_foreign_object_box())
+        return true;
+
     auto const& computed_values = this->computed_values();
 
     // https://drafts.csswg.org/css-will-change/#will-change
@@ -273,7 +277,7 @@ bool Node::establishes_a_fixed_positioning_containing_block() const
 static Box* nearest_ancestor_capable_of_forming_a_containing_block(Node& node)
 {
     for (auto* ancestor = node.parent(); ancestor; ancestor = ancestor->parent()) {
-        if (ancestor->is_block_container()
+        if ((ancestor->is_block_container() && !ancestor->is_fragmented_inline())
             || ancestor->display().is_flex_inside()
             || ancestor->display().is_grid_inside()
             || ancestor->is_replaced_box_with_children()) {
@@ -605,6 +609,7 @@ bool Node::is_sticky_position() const
 NodeWithStyle::NodeWithStyle(DOM::Document& document, DOM::Node* node, CSS::ComputedProperties const& computed_style)
     : Node(document, node)
     , m_computed_values(make<CSS::ComputedValues>())
+    , m_layout_index(document.allocate_layout_node_index())
 {
     m_has_style = true;
     m_is_body = node && node == document.body();
@@ -614,6 +619,7 @@ NodeWithStyle::NodeWithStyle(DOM::Document& document, DOM::Node* node, CSS::Comp
 NodeWithStyle::NodeWithStyle(DOM::Document& document, DOM::Node* node, NonnullOwnPtr<CSS::ComputedValues> computed_values)
     : Node(document, node)
     , m_computed_values(move(computed_values))
+    , m_layout_index(document.allocate_layout_node_index())
 {
     m_has_style = true;
     m_is_body = node && node == document.body();
@@ -640,7 +646,7 @@ void NodeWithStyle::ImageObserver::image_style_value_did_update(CSS::ImageStyleV
 {
     VERIFY(m_owner);
 
-    for (auto& paintable : m_owner->paintables())
+    if (auto paintable = m_owner->paintable())
         paintable->set_needs_repaint();
 
     // The body's background propagates to the root element's paintable, which holds the cached draw commands.
@@ -649,7 +655,7 @@ void NodeWithStyle::ImageObserver::image_style_value_did_update(CSS::ImageStyleV
         if (html_element) {
             if (auto html_layout_node = html_element->unsafe_layout_node()) {
                 if (html_element->should_use_body_background_properties()) {
-                    for (auto& paintable : html_layout_node->paintables())
+                    if (auto paintable = html_layout_node->paintable())
                         paintable->set_needs_repaint();
                 }
             }
@@ -1019,6 +1025,7 @@ void NodeWithStyle::apply_style(CSS::ComputedProperties const& computed_style)
 
     computed_values.set_stroke_linecap(computed_style.stroke_linecap());
     computed_values.set_stroke_linejoin(computed_style.stroke_linejoin());
+    computed_values.set_vector_effect(computed_style.vector_effect());
     computed_values.set_stroke_miterlimit(computed_style.stroke_miterlimit());
 
     computed_values.set_stroke_opacity(computed_style.stroke_opacity());
@@ -1241,10 +1248,27 @@ bool Node::has_replaced_element_table_display_adjustment() const
 
 bool Node::is_atomic_inline() const
 {
-    if (is_replaced_element())
+    if (is_replaced_element() || is_list_item_marker_box())
         return true;
     auto display = this->display();
     return display.is_inline_outside() && !display.is_flow_inside();
+}
+
+bool Node::is_fragmented_inline() const
+{
+    return is_inline_node()
+        || (is_list_item_box() && display().is_inline_outside() && display().is_flow_inside());
+}
+
+NodeWithStyleAndBoxModelMetrics const* Node::nearest_fragmented_inline_ancestor() const
+{
+    for (auto const* ancestor = parent(); ancestor; ancestor = ancestor->parent()) {
+        if (!ancestor->display().is_inline_outside() || !ancestor->display().is_flow_inside())
+            break;
+        if (ancestor->is_fragmented_inline())
+            return static_cast<NodeWithStyleAndBoxModelMetrics const*>(ancestor);
+    }
+    return nullptr;
 }
 
 // https://drafts.csswg.org/css-transforms-1/#transformable-element
@@ -1391,24 +1415,25 @@ bool NodeWithStyle::is_scroll_container() const
         || overflow_value_makes_box_a_scroll_container(computed_values().overflow_y());
 }
 
-void Node::add_paintable(RefPtr<Painting::Paintable> paintable)
+void Node::set_paintable(RefPtr<Painting::Paintable> paintable)
 {
-    if (!paintable)
-        return;
-    m_paintable.append(*paintable);
+    m_paintable = move(paintable);
 }
 
-void Node::clear_paintables()
+void Node::clear_paintable()
 {
-    if (!m_paintable.is_empty())
+    if (m_paintable)
         document().invalidate_stacking_context_tree();
 
     invalidate_paint_caches(*this);
-    for (auto& paintable : m_paintable) {
-        if (paintable->parent())
-            paintable->remove();
+    if (m_paintable) {
+        if (m_paintable->parent())
+            m_paintable->remove();
+        // NB: Layout state may retain this paintable after it stops being the node's current paintable, but its
+        //     chrome widgets must no longer use it for input handling.
+        m_paintable->detach_chrome_widgets();
+        m_paintable = nullptr;
     }
-    m_paintable.clear();
 }
 
 RefPtr<Painting::Paintable> Node::create_paintable() const
@@ -1475,50 +1500,22 @@ CSS::UserSelect Node::user_select_used_value() const
     if (!has_style_or_parent_with_style())
         return CSS::UserSelect::None;
 
-    // The used value is the same as the computed value, except:
-    auto computed_value = computed_values().user_select();
-
-    // 1. on editable elements where the used value is always 'contain' regardless of the computed value
-
-    // 2. when the computed value is 'auto', in which case the used value is one of the other values as defined below
-
-    // For the purpose of this specification, an editable element is either an editing host or a mutable form control with
-    // textual content, such as textarea.
-    auto* form_control = as_if<HTML::FormAssociatedTextControlElement>(dom_node());
-    // FIXME: Check if this needs to exclude input elements with types such as color or range, and if so, which ones exactly.
-    if ((dom_node() && dom_node()->is_editing_host()) || (form_control && form_control->text_control_to_html_element().is_mutable())) {
-        return CSS::UserSelect::Contain;
-    } else if (computed_value == CSS::UserSelect::Auto) {
-        // The used value of 'auto' is determined as follows:
-        // - On the '::before' and '::after' pseudo-elements, the used value is 'none'
-        if (is_generated_for_before_pseudo_element() || is_generated_for_after_pseudo_element()) {
-            return CSS::UserSelect::None;
-        }
-
-        // - If the element is an editable element, the used value is 'contain'
-        // NOTE: We already handled this above.
-
-        auto parent_element = parent();
-        if (parent_element) {
-            auto parent_used_value = parent_element->user_select_used_value();
-
-            // - Otherwise, if the used value of user-select on the parent of this element is 'all', the used value is 'all'
-            if (parent_used_value == CSS::UserSelect::All) {
-                return CSS::UserSelect::All;
-            }
-
-            // - Otherwise, if the used value of user-select on the parent of this element is 'none', the used value is
-            //   'none'
-            if (parent_used_value == CSS::UserSelect::None) {
-                return CSS::UserSelect::None;
-            }
-        }
-
-        // - Otherwise, the used value is 'text'
-        return CSS::UserSelect::Text;
+    if (!is_generated_for_pseudo_element()) {
+        if (auto const* node = dom_node())
+            return node->user_select_used_value();
     }
 
-    return computed_value;
+    auto computed_value = computed_values().user_select();
+    if (computed_value != CSS::UserSelect::Auto)
+        return computed_value;
+
+    if (is_generated_for_before_pseudo_element() || is_generated_for_after_pseudo_element())
+        return CSS::UserSelect::None;
+
+    if (auto parent_node = parent())
+        return parent_node->user_select_used_value();
+
+    return CSS::UserSelect::Text;
 }
 
 // https://drafts.csswg.org/css-contain-2/#containment-size
@@ -1696,19 +1693,27 @@ bool NodeWithStyleAndBoxModelMetrics::is_inline_flow_interrupting_block() const
     return true;
 }
 
-void Node::set_needs_layout_update(DOM::SetNeedsLayoutReason reason)
+void Node::set_needs_layout_update(DOM::SetNeedsLayoutReason reason, LayoutUpdatePropagation propagation)
 {
-    if (m_needs_layout_update)
-        return;
-
-    if constexpr (UPDATE_LAYOUT_DEBUG) {
-        // NOTE: We check some conditions here to avoid debug spam in documents that don't do layout.
-        auto navigable = this->navigable();
-        if (navigable && navigable->active_document() == &document())
-            dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(reason));
+    if (m_needs_layout_update && propagation == LayoutUpdatePropagation::ThroughAncestors) {
+        // A dirty node normally implies dirty ancestors, but the walk that marked a partial
+        // relayout boundary stopped there and left its ancestors clean, so a through-ancestors
+        // invalidation arriving on the boundary itself must still walk and mark them.
+        auto* box = as_if<Box>(this);
+        if (!box || !box->is_partial_relayout_boundary())
+            return;
     }
 
-    m_needs_layout_update = true;
+    if (!m_needs_layout_update) {
+        if constexpr (UPDATE_LAYOUT_DEBUG) {
+            // NOTE: We check some conditions here to avoid debug spam in documents that don't do layout.
+            auto navigable = this->navigable();
+            if (navigable && navigable->active_document() == &document())
+                dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(reason));
+        }
+
+        m_needs_layout_update = true;
+    }
 
     if (auto* box = as_if<Box>(this))
         box->reset_cached_intrinsic_sizes();
@@ -1723,12 +1728,17 @@ void Node::set_needs_layout_update(DOM::SetNeedsLayoutReason reason)
         return IterationDecision::Continue;
     });
 
+    if (propagation == LayoutUpdatePropagation::BoundarySelfOnly) {
+        document().partial_relayout_invalidation().record_boundary(as<Box>(*this));
+        return;
+    }
+
     for (auto* ancestor = parent(); ancestor; ancestor = ancestor->parent()) {
         if (ancestor->m_needs_layout_update)
             break;
         ancestor->m_needs_layout_update = true;
-        if (auto* svg_box = as_if<SVGSVGBox>(ancestor)) {
-            document().mark_svg_root_as_needing_relayout(*svg_box);
+        if (auto* box = as_if<Box>(ancestor); box && box->is_partial_relayout_boundary()) {
+            document().partial_relayout_invalidation().record_boundary(*box);
             break;
         }
     }

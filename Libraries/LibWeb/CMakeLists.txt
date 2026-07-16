@@ -637,7 +637,7 @@ set(SOURCES
     HTML/MimeType.cpp
     HTML/MimeTypeArray.cpp
     HTML/Navigable.cpp
-    HTML/NavigableId.cpp
+    HTML/CrossProcessId.cpp
     HTML/NavigableContainer.cpp
     HTML/NavigateEvent.cpp
     HTML/Navigation.cpp
@@ -817,6 +817,7 @@ set(SOURCES
     Layout/SVGSVGBox.cpp
     Layout/SVGTextBox.cpp
     Layout/SVGTextPathBox.cpp
+    Layout/ScrollableOverflow.cpp
     Layout/TableFormattingContext.cpp
     Layout/TableGrid.cpp
     Layout/TableWrapper.cpp
@@ -883,8 +884,10 @@ set(SOURCES
     Painting/Canvas2DCommandStream.cpp
     Painting/CanvasPaintable.cpp
     Painting/CheckBoxPaintable.cpp
+    Painting/ChromeWidget.cpp
     Painting/DisplayList.cpp
     Painting/DisplayListCommand.cpp
+    Painting/DisplayListDamage.cpp
     Painting/DisplayListPlayerSkia.cpp
     Painting/DisplayListRecorder.cpp
     Painting/DisplayListRecordingContext.cpp
@@ -894,6 +897,7 @@ set(SOURCES
     Painting/GradientPainting.cpp
     Painting/HitTestDisplayList.cpp
     Painting/ImagePaintable.cpp
+    Painting/InlinePaintable.cpp
     Painting/MarkerPaintable.cpp
     Painting/NavigableContainerViewportPaintable.cpp
     Painting/Paintable.cpp

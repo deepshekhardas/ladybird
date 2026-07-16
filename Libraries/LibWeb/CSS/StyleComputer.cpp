@@ -9,6 +9,7 @@
 
 #include <AK/BinarySearch.h>
 #include <AK/Bitmap.h>
+#include <AK/BuiltinWrappers.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
 #include <AK/Find.h>
@@ -141,7 +142,7 @@ SelectorList const& MatchingRule::absolutized_selectors() const
     VERIFY_NOT_REACHED();
 }
 
-FlyString const& MatchingRule::qualified_layer_name() const
+Utf16FlyString const& MatchingRule::qualified_layer_name() const
 {
     if (rule->type() == CSSRule::Type::Style)
         return static_cast<CSSStyleRule const&>(*rule).qualified_layer_name();
@@ -180,25 +181,31 @@ void StyleComputer::visit_edges(Visitor& visitor)
         rule.visit_edges(visitor);
 }
 
-Optional<String> StyleComputer::user_agent_style_sheet_source(StringView name)
+template<size_t length>
+static constexpr Utf16View utf16_view(char16_t const (&string)[length])
+{
+    return { string, length - 1 };
+}
+
+Optional<Utf16String> StyleComputer::user_agent_style_sheet_source(Utf16View name)
 {
     extern String const& default_stylesheet_source;
     extern String const& quirks_mode_stylesheet_source;
     extern String const& mathml_stylesheet_source;
     extern String const& svg_stylesheet_source;
 
-    if (name == "CSS/Default.css"sv)
-        return default_stylesheet_source;
-    if (name == "CSS/QuirksMode.css"sv)
-        return quirks_mode_stylesheet_source;
-    if (name == "MathML/Default.css"sv)
-        return mathml_stylesheet_source;
-    if (name == "SVG/Default.css"sv)
-        return svg_stylesheet_source;
+    if (name == utf16_view(u"CSS/Default.css"))
+        return Utf16String::from_utf8(default_stylesheet_source);
+    if (name == utf16_view(u"CSS/QuirksMode.css"))
+        return Utf16String::from_utf8(quirks_mode_stylesheet_source);
+    if (name == utf16_view(u"MathML/Default.css"))
+        return Utf16String::from_utf8(mathml_stylesheet_source);
+    if (name == utf16_view(u"SVG/Default.css"))
+        return Utf16String::from_utf8(svg_stylesheet_source);
     return {};
 }
 
-RuleCache const* StyleComputer::rule_cache_for_cascade_origin(CascadeOrigin cascade_origin, Optional<FlyString const> qualified_layer_name, GC::Ptr<DOM::ShadowRoot const> shadow_root) const
+RuleCache const* StyleComputer::rule_cache_for_cascade_origin(CascadeOrigin cascade_origin, Optional<Utf16FlyString const> qualified_layer_name, GC::Ptr<DOM::ShadowRoot const> shadow_root) const
 {
     auto& style_scope = shadow_root ? shadow_root->style_scope() : document().style_scope();
     auto const& rule_cache = style_scope.rule_cache();
@@ -557,7 +564,7 @@ static bool should_reject_with_parent_filter(DOM::AbstractElement abstract_eleme
     return !parent_filter_may_contain_all(*parent, required_hashes);
 }
 
-Vector<StyleComputer::ScopedMatchingRule> StyleComputer::collect_matching_rules_from_context(DOM::AbstractElement abstract_element, CascadeOrigin cascade_origin, GC::Ptr<DOM::ShadowRoot const> context_shadow_root, Optional<FlyString const> qualified_layer_name, u64* matching_pseudo_element_styles) const
+Vector<StyleComputer::ScopedMatchingRule> StyleComputer::collect_matching_rules_from_context(DOM::AbstractElement abstract_element, CascadeOrigin cascade_origin, GC::Ptr<DOM::ShadowRoot const> context_shadow_root, Optional<Utf16FlyString const> qualified_layer_name, u64* matching_pseudo_element_styles) const
 {
     auto const& root_node = abstract_element.element().root();
     auto shadow_root = as_if<DOM::ShadowRoot>(root_node);
@@ -884,7 +891,7 @@ void StyleComputer::apply_property_list_to_cascade(
     ReadonlySpan<StyleProperty> properties,
     CascadeOrigin cascade_origin,
     Important important,
-    Optional<FlyString> layer_name,
+    Optional<Utf16FlyString> layer_name,
     GC::Ptr<CSSStyleDeclaration const> source,
     GC::Ptr<DOM::ShadowRoot const> source_shadow_root,
     BypassPseudoElementPropertyWhitelist bypass_pseudo_element_property_whitelist) const
@@ -955,7 +962,7 @@ void StyleComputer::cascade_declarations(
     Vector<ScopedMatchingRule> const& matching_rules,
     CascadeOrigin cascade_origin,
     Important important,
-    Optional<FlyString> layer_name,
+    Optional<Utf16FlyString> layer_name,
     bool include_inline_style) const
 {
     for (auto const& match : matching_rules) {
@@ -1361,7 +1368,7 @@ void StyleComputer::process_animation_definitions(ComputedProperties const& comp
 
     auto& document = abstract_element.document();
 
-    auto* element_animations = abstract_element.css_defined_animations();
+    auto const* element_animations = abstract_element.css_defined_animations();
 
     // If we have a nullptr for element_animations it means that the pseudo element was invalid and thus we shouldn't apply animations
     if (!element_animations)
@@ -1393,11 +1400,21 @@ void StyleComputer::process_animation_definitions(ComputedProperties const& comp
         return in_display_none_subtree.value();
     };
 
-    HashTable<Utf16FlyString> defined_animation_names;
+    // The same @keyframes rule name may be repeated within an animation-name. Changes to the animation-name update
+    // existing animations by iterating over the new list of animations from last to first, and, for each animation,
+    // finding the last matching animation in the list of existing animations. If a match is found, the existing
+    // animation is updated using the animation properties corresponding to its position in the new list of animations,
+    // whilst maintaining its current playback time as described above. The matching animation is removed from the
+    // existing list of animations such that it will not match twice. If a match is not found, a new animation is
+    // created. As a result, updating animation-name from ‘a’ to ‘a, a’ will cause the existing animation for ‘a’ to
+    // become the second animation in the list and a new animation will be created for the first item in the list.
 
-    for (auto const& animation_properties : animation_definitions) {
+    auto existing_animations = *element_animations;
+    Vector<GC::Ref<CSSAnimation>> new_animations;
+
+    for (size_t i = animation_definitions.size(); i-- > 0;) {
+        auto const& animation_properties = animation_definitions[i];
         auto const& animation_name = animation_properties.name;
-        defined_animation_names.set(animation_name);
 
         auto find_keyframes = [&](GC::Ptr<DOM::ShadowRoot const> shadow_root) -> RefPtr<Animations::KeyframeEffect::KeyFrameSet const> {
             if (auto const* rule_cache = rule_cache_for_cascade_origin(CascadeOrigin::Author, {}, shadow_root)) {
@@ -1424,11 +1441,22 @@ void StyleComputer::process_animation_definitions(ComputedProperties const& comp
             return find_keyframes(nullptr);
         };
 
-        // Changes to the values of animation properties while the animation is running apply as if the animation had
-        // those values from when it began
-        if (auto const& existing_animation = element_animations->get(animation_properties.name); existing_animation.has_value()) {
-            as<Animations::KeyframeEffect>(*existing_animation.value()->effect()).set_key_frame_set(resolve_keyframes());
-            existing_animation.value()->apply_css_properties(animation_properties);
+        Optional<size_t> existing_animation_index;
+
+        for (size_t i = existing_animations.size(); i-- > 0;) {
+            if (existing_animations[i]->animation_name() == animation_name) {
+                existing_animation_index = i;
+                break;
+            }
+        }
+
+        if (existing_animation_index.has_value()) {
+            auto existing_animation = existing_animations.take(*existing_animation_index);
+
+            as<Animations::KeyframeEffect>(*existing_animation->effect()).set_key_frame_set(resolve_keyframes());
+            existing_animation->apply_css_properties(animation_properties);
+            existing_animation->set_animation_name_index(i);
+            new_animations.append(existing_animation);
             continue;
         }
 
@@ -1445,22 +1473,24 @@ void StyleComputer::process_animation_definitions(ComputedProperties const& comp
         animation->set_effect(effect);
 
         animation->apply_css_properties(animation_properties);
+        animation->set_animation_name_index(i);
 
         effect->set_key_frame_set(resolve_keyframes());
 
         effect->set_target(abstract_element);
-        abstract_element.set_has_css_defined_animations();
-        element_animations->set(animation_properties.name, animation);
+        new_animations.append(animation);
     }
 
     // Once an animation has started it continues until it ends or the animation-name is removed
-    for (auto const& existing_animation_name : element_animations->keys()) {
-        if (defined_animation_names.contains(existing_animation_name))
-            continue;
+    // NB: All animations that are matched by the new set of animations have been removed from `existing_animations` by
+    //     this point so any still in the Vector have had their animation-name entries removed.
+    for (auto const& existing_animation : existing_animations)
+        existing_animation->cancel(Animations::Animation::ShouldInvalidate::No);
 
-        element_animations->get(existing_animation_name).value()->cancel(Animations::Animation::ShouldInvalidate::No);
-        element_animations->remove(existing_animation_name);
-    }
+    // NB: We create animations in reverse definition order so flip it back.
+    new_animations.reverse();
+
+    abstract_element.set_css_defined_animations(move(new_animations));
 }
 
 static void collect_dimension_attribute(Vector<StyleProperty>& properties, DOM::Element const& element, Utf16FlyString const& attribute_name, CSS::PropertyID property_id)
@@ -2080,7 +2110,7 @@ static JsonArray serialize_devtools_selectors(MatchingRule const& rule)
 {
     JsonArray selectors;
     for (auto const& selector : rule.absolutized_selectors())
-        selectors.must_append(selector->serialize());
+        selectors.must_append(selector->serialize().to_utf8());
     return selectors;
 }
 
@@ -2099,7 +2129,7 @@ static JsonObject serialize_devtools_style_sheet_identifier(StyleSheetIdentifier
     if (identifier.dom_element_unique_id.has_value())
         serialized_identifier.set("domElementUniqueId"sv, identifier.dom_element_unique_id->value());
     if (identifier.url.has_value())
-        serialized_identifier.set("url"sv, *identifier.url);
+        serialized_identifier.set("url"sv, identifier.url->to_utf8());
     serialized_identifier.set("ruleCount"sv, identifier.rule_count);
     return serialized_identifier;
 }
@@ -2138,12 +2168,12 @@ static JsonObject serialize_devtools_matching_rule(DOM::Document const& document
     serialized_rule.set("selectors"sv, serialize_devtools_selectors(rule));
     serialized_rule.set("selectorsSpecificity"sv, serialize_devtools_selector_specificities(rule));
     serialized_rule.set("matchedSelectorIndexes"sv, move(matched_selector_indexes));
-    serialized_rule.set("cssText"sv, rule.rule->css_text());
+    serialized_rule.set("cssText"sv, rule.rule->serialized().to_utf8());
     if (authored_text.has_value()) {
         serialized_rule.set("authoredText"sv, *authored_text);
         serialized_rule.set("declarations"sv, serialize_devtools_style_declarations(document, parse_devtools_style_declarations(document, authored_text->bytes_as_string_view())));
     } else {
-        serialized_rule.set("authoredText"sv, declaration.serialized());
+        serialized_rule.set("authoredText"sv, declaration.serialized().to_utf8());
         serialized_rule.set("declarations"sv, serialize_devtools_style_declarations(document, declaration));
     }
     serialized_rule.set("styleSheetIndex"sv, rule.style_sheet_index);
@@ -2169,13 +2199,13 @@ static JsonObject serialize_devtools_inline_style(DOM::Document const& document,
     JsonObject serialized_rule;
     serialized_rule.set("type"sv, 100);
     serialized_rule.set("className"sv, 100);
-    serialized_rule.set("cssText"sv, declaration.serialized());
+    serialized_rule.set("cssText"sv, declaration.serialized().to_utf8());
     if (authored_text.has_value()) {
         auto authored_text_utf8 = authored_text->to_utf8();
         serialized_rule.set("authoredText"sv, authored_text_utf8);
         serialized_rule.set("declarations"sv, serialize_devtools_style_declarations(document, parse_devtools_style_declarations(document, authored_text->utf16_view())));
     } else {
-        serialized_rule.set("authoredText"sv, declaration.serialized());
+        serialized_rule.set("authoredText"sv, declaration.serialized().to_utf8());
         serialized_rule.set("declarations"sv, serialize_devtools_style_declarations(document, declaration));
     }
     serialized_rule.set("isSystem"sv, false);
@@ -4718,6 +4748,9 @@ void RuleCache::add_rule(MatchingRule const& matching_rule, Optional<PseudoEleme
 
     if (matching_rule.contains_pseudo_element && pseudo_element.has_value()) {
         if (Selector::PseudoElementSelector::is_known_pseudo_element_type(pseudo_element.value())) {
+            auto& pseudo_element_rules = rules_by_pseudo_element[to_underlying(pseudo_element.value())];
+            pseudo_element_rules_mask |= pseudo_element_style_bit(pseudo_element.value());
+
             // Normalized pseudo-element selectors end with a pseudo-element compound; bucket them
             // by the originating element compound so `.foo::before` keeps using the `.foo` bucket.
             auto const& bucket_compound_selector = [&]() -> Selector::CompoundSelector const& {
@@ -4730,10 +4763,10 @@ void RuleCache::add_rule(MatchingRule const& matching_rule, Optional<PseudoEleme
             if (!contains_root_pseudo_class
                 && !bucket_for_compound_selector(bucket_compound_selector).has_value()
                 && (subject_pseudo_class_buckets == SubjectPseudoClassBuckets::No || !subject_pseudo_class_bucket_for_compound_selector(bucket_compound_selector).has_value())
-                && add_rule_to_multiple_is_or_where_buckets(rules_by_pseudo_element[to_underlying(pseudo_element.value())], matching_rule, bucket_compound_selector, next_multi_bucket_rule_index)) {
+                && add_rule_to_multiple_is_or_where_buckets(pseudo_element_rules, matching_rule, bucket_compound_selector, next_multi_bucket_rule_index)) {
                 return;
             }
-            add_rule_to_rule_buckets(rules_by_pseudo_element[to_underlying(pseudo_element.value())], matching_rule, bucket_compound_selector, contains_root_pseudo_class, subject_pseudo_class_buckets, ancestor_hash_buckets);
+            add_rule_to_rule_buckets(pseudo_element_rules, matching_rule, bucket_compound_selector, contains_root_pseudo_class, subject_pseudo_class_buckets, ancestor_hash_buckets);
         }
         return;
     }
@@ -4758,7 +4791,13 @@ void RuleCache::for_each_matching_rules(DOM::AbstractElement abstract_element, F
 void RuleCache::for_each_matching_pseudo_element_rules(DOM::AbstractElement abstract_element, Function<bool(u32)> const& may_contain_ancestor_hash, Function<IterationDecision(Vector<MatchingRule> const&)> callback) const
 {
     VERIFY(!abstract_element.pseudo_element().has_value());
-    for (auto const& pseudo_element_rules : rules_by_pseudo_element) {
+
+    auto remaining_pseudo_element_rules = pseudo_element_rules_mask;
+    while (remaining_pseudo_element_rules != 0) {
+        auto pseudo_element_index = count_trailing_zeroes(remaining_pseudo_element_rules);
+        remaining_pseudo_element_rules &= remaining_pseudo_element_rules - 1;
+
+        auto const& pseudo_element_rules = rules_by_pseudo_element.at(pseudo_element_index);
         if (for_each_matching_rule_bucket(abstract_element, pseudo_element_rules, may_contain_ancestor_hash, callback) == IterationDecision::Break)
             return;
     }

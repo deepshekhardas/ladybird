@@ -197,8 +197,8 @@ void HitTestDisplayList::append_box(Paintable const& paintable_box, Paintable& t
 {
     Optional<size_t> caret_line_index;
     Optional<CSSPixelRect> caret_line_rect;
-    if (auto const& line_box_data = paintable_box.containing_line_box_data(); line_box_data.has_value()) {
-        caret_line_index = line_box_data->index;
+    if (auto line_box_index = paintable_box.containing_line_box_index(); line_box_index.has_value()) {
+        caret_line_index = line_box_index;
         caret_line_rect = paintable_box.absolute_containing_line_box_rect();
     }
 
@@ -271,7 +271,7 @@ void HitTestDisplayList::append_text_fragment(PaintableFragment const& fragment,
         .text_fragment = &fragment,
         .rect = fragment.absolute_rect(),
         .caret_rect = fragment.range_rect(Paintable::SelectionState::StartAndEnd, fragment.dom_start_offset_in_node(), fragment.dom_end_offset_in_node()),
-        .caret_line_index = fragment.line_box_data().index,
+        .caret_line_index = fragment.line_index(),
         .caret_line_rect = fragment.absolute_line_box_rect(),
         .block_container_margin_rect = absolute_margin_box_rect_for_containing_block(fragment),
         .visual_context_index = visual_context_index,
@@ -307,12 +307,12 @@ void HitTestDisplayList::append_empty_line(PaintableFragment const& sibling_frag
     add_item_to_caret_items(item_index);
 }
 
-void HitTestDisplayList::append_empty_editable(PaintableWithLines const& paintable, CSSPixelRect rect, VisualContextIndex visual_context_index)
+void HitTestDisplayList::append_empty_editable(Paintable const& paintable, CSSPixelRect rect, VisualContextIndex visual_context_index)
 {
     auto item_index = m_items.size();
     m_items.append({
         .kind = ItemKind::EmptyEditable,
-        .paintable = const_cast<PaintableWithLines&>(paintable),
+        .paintable = const_cast<Paintable&>(paintable),
         .chrome_widget = {},
         .text_fragment = nullptr,
         .rect = rect,
@@ -707,6 +707,18 @@ Optional<CaretPosition> HitTestDisplayList::caret_position_for_line(CaretLine co
     if (block_coordinate >= block_axis_end(line.rect, writing_mode)
         && (inline_coordinate < inline_axis_start(line.rect, writing_mode) || inline_coordinate >= inline_axis_end(line.rect, writing_mode)))
         return caret_position_for_item(item_at_line_edge(CaretPositionType::After), local_point, CaretPositionType::After);
+
+    // Points past either inline edge resolve to the corresponding logical line edge. This also accounts for a
+    // reversed inline axis, where the logical start is the physically trailing edge.
+    if (inline_coordinate < inline_axis_start(line.rect, writing_mode)) {
+        auto type = inline_axis_is_reverse ? CaretPositionType::After : CaretPositionType::Before;
+        return caret_position_for_item(item_at_line_edge(type), local_point, type);
+    }
+
+    if (inline_coordinate >= inline_axis_end(line.rect, writing_mode)) {
+        auto type = inline_axis_is_reverse ? CaretPositionType::Before : CaretPositionType::After;
+        return caret_position_for_item(item_at_line_edge(type), local_point, type);
+    }
 
     Optional<size_t> closest_item_index;
     auto closest_block_distance = CSSPixels::max();

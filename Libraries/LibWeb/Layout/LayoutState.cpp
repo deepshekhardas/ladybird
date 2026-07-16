@@ -8,7 +8,6 @@
 
 #include <AK/Debug.h>
 #include <AK/HashMap.h>
-#include <AK/Tuple.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Layout/AvailableSpace.h>
@@ -16,9 +15,7 @@
 #include <LibWeb/Layout/LayoutState.h>
 #include <LibWeb/Layout/ListItemBox.h>
 #include <LibWeb/Layout/ListItemMarkerBox.h>
-#include <LibWeb/Layout/SVGSVGBox.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Painting/AccumulatedVisualContext.h>
 #include <LibWeb/Painting/PaintableWithLines.h>
 #include <LibWeb/Painting/SVGForeignObjectPaintable.h>
 #include <LibWeb/Painting/SVGGraphicsPaintable.h>
@@ -27,8 +24,9 @@
 
 namespace Web::Layout {
 
-LayoutState::LayoutState(NodeWithStyle const& subtree_root)
+LayoutState::LayoutState(NodeWithStyle const& subtree_root, Purpose purpose)
     : m_subtree_root(&subtree_root)
+    , m_purpose(purpose)
 {
 }
 
@@ -36,7 +34,7 @@ LayoutState::~LayoutState()
 {
 }
 
-static Painting::LineBoxData line_box_data_for(LineBox const& line_box, size_t line_index)
+static CSSPixelRect united_fragment_rect_for_line_box(LineBox const& line_box)
 {
     CSSPixelRect rect;
     bool saw_fragment = false;
@@ -49,16 +47,20 @@ static Painting::LineBoxData line_box_data_for(LineBox const& line_box, size_t l
         saw_fragment = true;
     }
 
-    if (!saw_fragment)
-        return { line_index, {} };
-
     auto writing_mode = line_box.fragments().first().writing_mode();
     if (writing_mode == CSS::WritingMode::HorizontalTb) {
         rect.set_y(line_box.bottom() - line_box.height());
         rect.set_height(line_box.height());
     }
 
-    return { line_index, rect };
+    return rect;
+}
+
+static CSSPixelRect rect_for_line_box(LineBox const& line_box, CSSPixels containing_block_content_width)
+{
+    if (line_box.fragments().is_empty())
+        return { 0, line_box.bottom() - line_box.height(), containing_block_content_width, line_box.height() };
+    return united_fragment_rect_for_line_box(line_box);
 }
 
 void LayoutState::ensure_capacity(u32 node_count)
@@ -112,15 +114,6 @@ LayoutState::UsedValues& LayoutState::create(NodeWithStyle const& node, Optional
     return used_values;
 }
 
-void LayoutState::discard_used_values_for_descendants(Box const& root)
-{
-    root.for_each_in_subtree([&](auto const& descendant) {
-        if (auto const* node_with_style = as_if<NodeWithStyle>(descendant))
-            m_used_values_store.remove(node_with_style->layout_index());
-        return TraversalDecision::Continue;
-    });
-}
-
 LayoutState::UsedValues& LayoutState::populate_from_paintable(NodeWithStyle const& node, Painting::Paintable const& paintable)
 {
     VERIFY(m_subtree_root);
@@ -132,17 +125,6 @@ LayoutState::UsedValues& LayoutState::populate_from_paintable(NodeWithStyle cons
     used_values.m_node = &node;
     used_values.materialize_from_paintable(paintable);
     return used_values;
-}
-
-LayoutState::UsedValues& LayoutState::populate_node_from(LayoutState const& source, NodeWithStyle const& node)
-{
-    VERIFY(m_subtree_root);
-    auto index = node.layout_index();
-    VERIFY(!m_used_values_store.get(index));
-
-    auto& values = m_used_values_store.allocate(index);
-    values = source.get(node);
-    return values;
 }
 
 LayoutState::UsedValues const* LayoutState::try_get(NodeWithStyle const& node) const
@@ -172,276 +154,9 @@ CSSPixelPoint LayoutState::cumulative_offset(UsedValues const& used_values) cons
     return used_values.content_offset();
 }
 
-// https://drafts.csswg.org/css-overflow-3/#scrollable-overflow-region
-using ContainedBoxesMap = HashMap<Box const*, Vector<Box const*>>;
-
-struct PhysicalOverflowDirections {
-    bool x_positive { true };
-    bool y_positive { true };
-};
-
-struct LogicalAxis {
-    bool is_horizontal { false };
-    bool is_reverse { false };
-};
-
-static bool inline_axis_is_horizontal(CSS::WritingMode writing_mode)
-{
-    return writing_mode == CSS::WritingMode::HorizontalTb;
-}
-
-static PhysicalOverflowDirections physical_overflow_directions(Box const& box)
-{
-    auto const& computed_values = box.computed_values();
-    LogicalAxis inline_axis {
-        .is_horizontal = inline_axis_is_horizontal(computed_values.writing_mode()),
-        .is_reverse = computed_values.inline_axis_is_reverse(),
-    };
-    LogicalAxis block_axis {
-        .is_horizontal = !inline_axis.is_horizontal,
-        .is_reverse = computed_values.block_axis_is_reverse(),
-    };
-
-    auto horizontal_and_vertical_axes = [&]() {
-        if (!box.display().is_flex_inside())
-            return AK::Tuple { inline_axis.is_horizontal ? inline_axis : block_axis, inline_axis.is_horizontal ? block_axis : inline_axis };
-
-        auto is_row_layout = computed_values.flex_direction() == CSS::FlexDirection::Row
-            || computed_values.flex_direction() == CSS::FlexDirection::RowReverse;
-
-        auto main_axis = is_row_layout ? inline_axis : block_axis;
-        if (computed_values.flex_direction() == CSS::FlexDirection::RowReverse
-            || computed_values.flex_direction() == CSS::FlexDirection::ColumnReverse) {
-            main_axis.is_reverse = !main_axis.is_reverse;
-        }
-
-        auto cross_axis = is_row_layout ? block_axis : inline_axis;
-        if (computed_values.flex_wrap() == CSS::FlexWrap::WrapReverse)
-            cross_axis.is_reverse = !cross_axis.is_reverse;
-
-        return AK::Tuple { main_axis.is_horizontal ? main_axis : cross_axis, main_axis.is_horizontal ? cross_axis : main_axis };
-    };
-
-    auto axes = horizontal_and_vertical_axes();
-    auto horizontal_axis = axes.get<0>();
-    auto vertical_axis = axes.get<1>();
-    return {
-        .x_positive = !horizontal_axis.is_reverse,
-        .y_positive = !vertical_axis.is_reverse,
-    };
-}
-
-static CSSPixelRect apply_css_transform_to_overflow_rect(Box const& box, CSSPixelRect const& rect)
-{
-    auto const& paintable_box = *box.paintable_box();
-    auto transform_data = Painting::compute_transform(paintable_box, box.computed_values(), 1.0);
-    if (!transform_data.has_value())
-        return rect;
-
-    auto affine = Gfx::extract_2d_affine_transform(transform_data->matrix);
-    auto transformed_rect = rect.to_type<float>();
-    transformed_rect.translate_by(-transform_data->origin);
-    transformed_rect = affine.map(transformed_rect);
-    transformed_rect.translate_by(transform_data->origin);
-    return transformed_rect.to_type<CSSPixels>();
-}
-
-static CSSPixelRect measure_scrollable_overflow(Box const& box, ContainedBoxesMap const& contained_boxes_map)
-{
-    if (!box.paintable_box())
-        return {};
-
-    auto const& paintable_box = *box.paintable_box();
-
-    if (paintable_box.scrollable_overflow_rect().has_value())
-        return paintable_box.scrollable_overflow_rect().value();
-
-    // The scrollable overflow area is the union of:
-
-    // - The scroll container’s own padding box.
-    auto const paintable_absolute_padding_box = paintable_box.absolute_padding_box_rect();
-    auto const paintable_absolute_content_box = paintable_box.absolute_rect();
-    auto scrollable_overflow_rect = paintable_absolute_padding_box;
-
-    // Replaced SVG viewports clip their content
-    if (is<SVGSVGBox>(box)) {
-        const_cast<Painting::Paintable&>(paintable_box).set_overflow_data({
-            .scrollable_overflow_rect = scrollable_overflow_rect,
-            .has_scrollable_overflow = false,
-        });
-        return scrollable_overflow_rect;
-    }
-
-    auto overflow_directions = physical_overflow_directions(box);
-    auto content_overflows_content_box_in_x_axis = false;
-    auto content_overflows_content_box_in_y_axis = false;
-    auto content_overflows_content_box_on_right = false;
-    auto content_overflows_content_box_on_bottom = false;
-
-    auto update_content_overflow_x_axis = [&](CSSPixelRect const& rect) {
-        if (rect.left() < paintable_absolute_content_box.left()
-            || rect.right() > paintable_absolute_content_box.right()) {
-            content_overflows_content_box_in_x_axis = true;
-        }
-        if (rect.right() > paintable_absolute_content_box.right())
-            content_overflows_content_box_on_right = true;
-    };
-
-    auto update_content_overflow_y_axis = [&](CSSPixelRect const& rect) {
-        if (rect.top() < paintable_absolute_content_box.top()
-            || rect.bottom() > paintable_absolute_content_box.bottom()) {
-            content_overflows_content_box_in_y_axis = true;
-        }
-        if (rect.bottom() > paintable_absolute_content_box.bottom())
-            content_overflows_content_box_on_bottom = true;
-    };
-
-    auto update_content_overflow_axes = [&](CSSPixelRect const& rect) {
-        update_content_overflow_x_axis(rect);
-        update_content_overflow_y_axis(rect);
-    };
-
-    // - All line boxes directly contained by the scroll container.
-    if (auto first_paintable = box.first_paintable(); auto const* paintable_with_lines = as_if<Painting::PaintableWithLines>(first_paintable.ptr())) {
-        for (auto const& fragment : paintable_with_lines->fragments()) {
-            auto fragment_rect = fragment.absolute_rect();
-            scrollable_overflow_rect.unite(fragment_rect);
-            update_content_overflow_axes(fragment_rect);
-        }
-    }
-
-    auto content_overflow_rect = scrollable_overflow_rect;
-
-    // - The border boxes of all boxes for which it is the containing block and whose border boxes are positioned not
-    //   wholly in the negative scrollable overflow region,
-    //   FIXME: accounting for 3D transforms by projecting each box onto the plane of the element that establishes
-    //          its 3D rendering context. [CSS3-TRANSFORMS]
-    if (auto it = contained_boxes_map.find(&box); it != contained_boxes_map.end()) {
-        for (auto const* child_ptr : it->value) {
-            auto const& child = *child_ptr;
-
-            // https://drafts.csswg.org/css-position/#fixed-positioning-containing-block
-            // [..] As a result, parts of fixed-positioned boxes that extend outside the layout viewport/page area
-            //      cannot be scrolled to and will not print.
-            // FIXME: Properly establish the fixed positioning containing block for `position: fixed`
-            if (child.is_fixed_position())
-                continue;
-
-            auto child_border_box = apply_css_transform_to_overflow_rect(child, child.paintable_box()->absolute_border_box_rect());
-
-            // NOTE: Only boxes that are not wholly in the unreachable scrollable overflow region contribute.
-            auto wholly_in_unreachable_x = overflow_directions.x_positive
-                ? child_border_box.right() < paintable_absolute_padding_box.x()
-                : child_border_box.x() > paintable_absolute_padding_box.right();
-            auto wholly_in_unreachable_y = overflow_directions.y_positive
-                ? child_border_box.bottom() < paintable_absolute_padding_box.y()
-                : child_border_box.y() > paintable_absolute_padding_box.bottom();
-            if (wholly_in_unreachable_x || wholly_in_unreachable_y)
-                continue;
-
-            // Border boxes with zero area do not affect the scrollable overflow area.
-            if (!child_border_box.is_empty()) {
-                scrollable_overflow_rect.unite(child_border_box);
-                content_overflow_rect.unite(child_border_box);
-                update_content_overflow_axes(child_border_box);
-            }
-
-            // - The scrollable overflow areas of all of the above boxes (including zero-area boxes and accounting for
-            //   transforms as described above), provided they themselves have overflow: visible (i.e. do not themselves
-            //   trap the overflow) and that scrollable overflow is not already clipped (e.g. by the clip property or the
-            //   contain property).
-            // Scrollable overflow is already clipped by the contain property.
-            if (child.has_layout_containment() || child.has_paint_containment())
-                continue;
-
-            if (child.computed_values().overflow_x() == CSS::Overflow::Visible || child.computed_values().overflow_y() == CSS::Overflow::Visible) {
-                auto child_scrollable_overflow = apply_css_transform_to_overflow_rect(child, measure_scrollable_overflow(child, contained_boxes_map));
-                if (!child_scrollable_overflow.is_empty()) {
-                    if (child.computed_values().overflow_x() == CSS::Overflow::Visible) {
-                        scrollable_overflow_rect.unite_horizontally(child_scrollable_overflow);
-                        update_content_overflow_x_axis(child_scrollable_overflow);
-                    }
-                    if (child.computed_values().overflow_y() == CSS::Overflow::Visible) {
-                        scrollable_overflow_rect.unite_vertically(child_scrollable_overflow);
-                        update_content_overflow_y_axis(child_scrollable_overflow);
-                    }
-                }
-            }
-        }
-    }
-
-    // FIXME: - The margin areas of grid item and flex item boxes for which the box establishes a containing block.
-
-    // - Additional padding added to the scrollable overflow rectangle as necessary to enable scroll positions that
-    //   satisfy the requirements of both place-content: start and place-content: end alignment.
-    auto has_scrollable_overflow_in_x_axis = box.is_scroll_container()
-        && (scrollable_overflow_rect.left() < paintable_absolute_padding_box.left()
-            || scrollable_overflow_rect.right() > paintable_absolute_padding_box.right());
-    auto has_scrollable_overflow_in_y_axis = box.is_scroll_container()
-        && (scrollable_overflow_rect.top() < paintable_absolute_padding_box.top()
-            || scrollable_overflow_rect.bottom() > paintable_absolute_padding_box.bottom());
-    auto has_scrollable_overflow = has_scrollable_overflow_in_x_axis || has_scrollable_overflow_in_y_axis;
-    if (has_scrollable_overflow) {
-        auto left = scrollable_overflow_rect.x();
-        auto top = scrollable_overflow_rect.y();
-        auto right = scrollable_overflow_rect.right();
-        auto bottom = scrollable_overflow_rect.bottom();
-
-        if (content_overflows_content_box_in_x_axis) {
-            if (overflow_directions.x_positive && content_overflows_content_box_on_right)
-                right = max(right, content_overflow_rect.right() + paintable_box.box_model().padding.right);
-            else if (!overflow_directions.x_positive)
-                left = min(left, content_overflow_rect.x() - paintable_box.box_model().padding.left);
-        }
-
-        if (content_overflows_content_box_in_y_axis) {
-            if (overflow_directions.y_positive && content_overflows_content_box_on_bottom)
-                bottom = max(bottom, content_overflow_rect.bottom() + paintable_box.box_model().padding.bottom);
-            else if (!overflow_directions.y_positive)
-                top = min(top, content_overflow_rect.y() - paintable_box.box_model().padding.top);
-        }
-
-        scrollable_overflow_rect = {
-            left,
-            top,
-            max(right - left, CSSPixels { 0 }),
-            max(bottom - top, CSSPixels { 0 }),
-        };
-    }
-
-    // Additionally, due to Web-compatibility constraints (caused by authors exploiting legacy bugs to surreptitiously
-    // hide content from visual readers but not search engines and/or speech output), UAs must clip any content in the
-    // unreachable scrollable overflow region.
-    //
-    // https://drafts.csswg.org/css-overflow-3/#unreachable-scrollable-overflow-region
-    // Unless otherwise adjusted (e.g. by content alignment [css-align-3]), the area beyond the scroll origin in either
-    // axis is considered the unreachable scrollable overflow region: content rendered here is not accessible to the
-    // reader, see § 2.2 Scrollable Overflow.
-    auto left = overflow_directions.x_positive ? max(scrollable_overflow_rect.x(), paintable_absolute_padding_box.x()) : scrollable_overflow_rect.x();
-    auto top = overflow_directions.y_positive ? max(scrollable_overflow_rect.y(), paintable_absolute_padding_box.y()) : scrollable_overflow_rect.y();
-    auto right = overflow_directions.x_positive ? scrollable_overflow_rect.right() : min(scrollable_overflow_rect.right(), paintable_absolute_padding_box.right());
-    auto bottom = overflow_directions.y_positive ? scrollable_overflow_rect.bottom() : min(scrollable_overflow_rect.bottom(), paintable_absolute_padding_box.bottom());
-    if (left != scrollable_overflow_rect.x() || top != scrollable_overflow_rect.y() || right != scrollable_overflow_rect.right() || bottom != scrollable_overflow_rect.bottom()) {
-        scrollable_overflow_rect = {
-            left,
-            top,
-            max(right - left, CSSPixels { 0 }),
-            max(bottom - top, CSSPixels { 0 }),
-        };
-        has_scrollable_overflow = !paintable_absolute_padding_box.contains(scrollable_overflow_rect) && box.is_scroll_container();
-    }
-
-    const_cast<Painting::Paintable&>(paintable_box).set_overflow_data({
-        .scrollable_overflow_rect = scrollable_overflow_rect,
-        .has_scrollable_overflow = has_scrollable_overflow,
-    });
-
-    return scrollable_overflow_rect;
-}
-
 struct InlineAncestorChainRelativeOffset {
     CSSPixelPoint offset;
-    bool found_inline_node { false };
+    bool found_fragmented_inline_node { false };
 };
 
 // Accumulates relative position insets from a chain of inline-flow ancestors, starting at first_ancestor
@@ -454,10 +169,10 @@ static InlineAncestorChainRelativeOffset accumulated_relative_insets_from_inline
             break;
         if (!ancestor->display().is_inline_outside() || !ancestor->display().is_flow_inside())
             break;
-        result.found_inline_node |= is<Layout::InlineNode>(*ancestor);
+        result.found_fragmented_inline_node |= ancestor->is_fragmented_inline();
         if (ancestor->computed_values().position() == CSS::Positioning::Relative) {
-            VERIFY(ancestor->first_paintable());
-            auto const& ancestor_paintable_box = *ancestor->first_paintable();
+            VERIFY(ancestor->paintable());
+            auto const& ancestor_paintable_box = *ancestor->paintable();
             auto const& inset = ancestor_paintable_box.box_model().inset;
             result.offset.translate_by(inset.left, inset.top);
         }
@@ -468,133 +183,127 @@ static InlineAncestorChainRelativeOffset accumulated_relative_insets_from_inline
 void LayoutState::resolve_relative_positions()
 {
     // This function resolves relative position offsets contributed by inline-flow ancestor chains, which
-    // apply both to fragments that belong to inline paintables and to block-level boxes interrupting an
-    // inline (block-in-inline). It runs *after* the paint tree has been constructed, so it modifies
-    // paintable node & fragment offsets directly.
+    // apply to fragments, to inline box pieces, and to block-level boxes interrupting an inline
+    // (block-in-inline). It runs *after* the paint tree has been constructed, so it modifies
+    // paintable node, fragment & piece offsets directly.
     m_used_values_store.for_each([&](UsedValues& used_values) {
         auto& node = const_cast<NodeWithStyle&>(used_values.node());
 
+        // Nodes outside the committed subtree (materialized containing blocks) keep their
+        // already-resolved offsets.
+        if (m_subtree_root && !m_subtree_root->is_inclusive_ancestor_of(node))
+            return;
+
         if (auto const* box = as_if<Box>(node); box && box->is_in_flow() && box->display().is_block_outside()) {
             auto accumulated = accumulated_relative_insets_from_inline_ancestor_chain(box->parent(), box->containing_block());
-            if (accumulated.found_inline_node) {
-                for (auto& paintable : node.paintables()) {
-                    auto& paintable_box = *paintable;
-                    paintable_box.set_offset(paintable_box.offset().translated(accumulated.offset));
-                }
+            if (accumulated.found_fragmented_inline_node) {
+                if (auto paintable = node.paintable())
+                    paintable->set_offset(paintable->offset().translated(accumulated.offset));
             }
         }
 
-        for (auto& paintable : node.paintables()) {
-            auto* inline_paintable = as_if<Painting::PaintableWithLines>(paintable.ptr());
-            if (!inline_paintable || !is<Layout::InlineNode>(inline_paintable->layout_node()))
-                continue;
+        auto* paintable_with_lines = as_if<Painting::PaintableWithLines>(node.paintable().ptr());
+        if (!paintable_with_lines)
+            return;
 
-            for (auto& fragment : inline_paintable->fragments()) {
-                auto accumulated = accumulated_relative_insets_from_inline_ancestor_chain(fragment.layout_node().parent(), nullptr);
-                if (!accumulated.offset.is_zero())
-                    const_cast<Painting::PaintableFragment&>(fragment).set_offset(fragment.offset().translated(accumulated.offset));
-            }
+        for (auto& fragment : paintable_with_lines->fragments()) {
+            auto accumulated = accumulated_relative_insets_from_inline_ancestor_chain(fragment.layout_node().parent(), nullptr);
+            if (!accumulated.offset.is_zero())
+                fragment.set_offset(fragment.offset().translated(accumulated.offset));
+        }
+
+        HashMap<Layout::Node const*, CSSPixelPoint> accumulated_offset_per_node;
+        for (auto& piece : paintable_with_lines->inline_box_pieces()) {
+            auto const* piece_node = piece.node.ptr();
+            if (!piece_node)
+                continue;
+            // The chain starts at the piece's own node: a relative inline box shifts its own pieces.
+            auto offset = accumulated_offset_per_node.ensure(piece_node, [&] {
+                return accumulated_relative_insets_from_inline_ancestor_chain(piece_node, nullptr).offset;
+            });
+            if (!offset.is_zero())
+                piece.border_box_rect.translate_by(offset);
         }
     });
 }
 
-static Optional<size_t> line_index_for_paint_parent_matching(Painting::Paintable const& paintable)
+static void build_paint_tree(Node& node, Painting::Paintable* parent_paintable = nullptr, Painting::Paintable* insert_before_paintable = nullptr)
 {
-    if (auto const* paintable_with_lines = as_if<Painting::PaintableWithLines>(paintable); paintable_with_lines && is<InlineNode>(paintable.layout_node()))
-        return paintable_with_lines->line_index();
-
-    if (paintable.containing_line_box_data().has_value())
-        return paintable.containing_line_box_data()->index;
-
-    return {};
-}
-
-// An InlineNode has one paintable per line it spans; a child paintable must be attached to the parent
-// paintable for the line it belongs to, keyed by line index.
-static void build_paint_tree(Node& node, Painting::Paintable* fallback_parent_paintable = nullptr, HashMap<size_t, Painting::Paintable*> const* parent_paintable_by_line_index = nullptr)
-{
-    for (auto& paintable : node.paintables()) {
-        auto* parent_paintable = fallback_parent_paintable;
-        if (parent_paintable_by_line_index) {
-            if (auto line_index = line_index_for_paint_parent_matching(*paintable); line_index.has_value()) {
-                if (auto matching_parent = parent_paintable_by_line_index->get(line_index.value()); matching_parent.has_value())
-                    parent_paintable = matching_parent.value();
-            }
-        }
+    Painting::Paintable* paintable_for_children = nullptr;
+    if (auto paintable = node.paintable()) {
         if (parent_paintable && !paintable->forms_unconnected_subtree()) {
             VERIFY(!paintable->parent());
-            parent_paintable->append_child(paintable);
+            parent_paintable->insert_before(*paintable, insert_before_paintable);
         }
         paintable->set_dom_node(node.dom_node());
         if (node.dom_node())
             node.dom_node()->set_paintable(paintable);
+        paintable_for_children = paintable.ptr();
+    } else if (node.is_fragmented_inline()) {
+        // An inline box without a paintable (it was never laid out) must not orphan its
+        // descendants' paintables; pass the nearest ancestor paintable through. Other
+        // paintable-less nodes (e.g. non-rendered SVG subtrees) keep their descendants
+        // disconnected on purpose.
+        paintable_for_children = parent_paintable;
     }
 
-    if (!node.first_child())
-        return;
-
-    HashMap<size_t, Painting::Paintable*> paintable_by_line_index;
-    if (is<InlineNode>(node)) {
-        for (auto& paintable : node.paintables()) {
-            if (auto* paintable_with_lines = as_if<Painting::PaintableWithLines>(paintable.ptr()))
-                paintable_by_line_index.set(paintable_with_lines->line_index(), paintable_with_lines);
-        }
-    }
-    for (auto child = node.first_child(); child; child = child->next_sibling()) {
-        // An InlineNode without paintables of its own (an anonymous inline whose only children are
-        // out-of-flow boxes generates no line fragments) must not orphan its descendants' paintables;
-        // pass the nearest ancestor paintable through. Other paintable-less nodes (e.g. non-rendered
-        // SVG subtrees) keep their descendants disconnected on purpose.
-        auto* fallback_for_children = node.first_paintable() ? node.first_paintable().ptr() : (is<InlineNode>(node) ? fallback_parent_paintable : nullptr);
-        build_paint_tree(*child, fallback_for_children, is<InlineNode>(node) ? &paintable_by_line_index : nullptr);
-    }
+    for (auto child = node.first_child(); child; child = child->next_sibling())
+        build_paint_tree(*child, paintable_for_children);
 }
 
 void LayoutState::commit(Box& root)
 {
-    RefPtr<Painting::Paintable> parent_paintable;
     if (!root.is_viewport()) {
-        if (auto existing = root.first_paintable(); auto* existing_box = existing.ptr()) {
-            parent_paintable = existing_box->parent();
-            if (parent_paintable)
-                parent_paintable->remove_child(*existing_box);
+        if (auto existing_paintable = root.paintable()) {
+            commit(root, *existing_paintable);
+            return;
         }
     }
 
+    commit_used_values_and_build_paint_tree(root, nullptr, nullptr);
+}
+
+void LayoutState::commit(Box& root, Painting::Paintable& paintable_to_replace)
+{
+    // Splice the rebuilt paint subtree exactly where the replaced paintable stands, because
+    // paint and hit-test order between siblings with equal stacking follow paintable tree
+    // order.
+    NonnullRefPtr<Painting::Paintable> protect_replaced_paintable = paintable_to_replace;
+    RefPtr<Painting::Paintable> parent_paintable = paintable_to_replace.parent();
+    RefPtr<Painting::Paintable> insert_before_paintable = paintable_to_replace.next_sibling();
+    if (parent_paintable)
+        parent_paintable->remove_child(paintable_to_replace);
+
+    commit_used_values_and_build_paint_tree(root, move(parent_paintable), move(insert_before_paintable));
+}
+
+void LayoutState::commit_used_values_and_build_paint_tree(Box& root, RefPtr<Painting::Paintable> parent_paintable, RefPtr<Painting::Paintable> insert_before_paintable)
+{
     // Cache existing paintables before clearing.
     HashMap<Node const*, NonnullRefPtr<Painting::Paintable>> paintable_cache;
     root.for_each_in_inclusive_subtree([&](Node& node) {
-        if (auto paintable = node.first_paintable(); auto* paintable_box = paintable.ptr()) {
-            // InlineNodes are excluded because they can span multiple lines, with a separate
-            // InlinePaintable created for each line via create_paintable_for_line_with_index().
-            // This 1:N relationship between layout node and paintables, combined with the
-            // dynamic nature of fragment relocation, makes simple 1:1 caching inapplicable.
-            if (!is<InlineNode>(node))
-                paintable_cache.set(&node, *paintable_box);
-        }
+        if (auto paintable = node.paintable())
+            paintable_cache.set(&node, *paintable);
         return TraversalDecision::Continue;
     });
 
     // Go through the layout tree and detach all paintables. The layout tree should only point to the new paintable tree
     // which we're about to build.
     root.for_each_in_inclusive_subtree([](Node& node) {
-        node.clear_paintables();
+        node.clear_paintable();
         return TraversalDecision::Continue;
     });
 
     // After this point, we should have a clean slate to build the new paint tree.
 
-    HashTable<Layout::InlineNode*> inline_nodes;
-
+    Vector<Node*> fragmented_inline_nodes;
     root.for_each_in_inclusive_subtree([&](Node& node) {
         if (auto* dom_node = node.dom_node())
             dom_node->clear_paintable();
-        if (is<InlineNode>(node) && node.dom_node())
-            inline_nodes.set(static_cast<InlineNode*>(&node));
+        if (node.is_fragmented_inline() && node.dom_node())
+            fragmented_inline_nodes.append(&node);
         return TraversalDecision::Continue;
     });
-
-    HashTable<WeakPtr<Painting::PaintableWithLines>> inline_node_paintables;
 
     auto transfer_box_model_metrics = [](Painting::BoxModelMetrics& box_model, UsedValues const& used_values) {
         box_model.inset = { used_values.inset_top, used_values.inset_right, used_values.inset_bottom, used_values.inset_left };
@@ -603,32 +312,22 @@ void LayoutState::commit(Box& root)
         box_model.margin = { used_values.margin_top, used_values.margin_right, used_values.margin_bottom, used_values.margin_left };
     };
 
-    auto try_to_relocate_fragment_in_inline_node = [&](auto& fragment, Painting::LineBoxData line_box_data, Painting::Paintable::FragmentationState fragmentation_state) -> bool {
-        for (auto const* parent = fragment.layout_node().parent(); parent; parent = parent->parent()) {
-            if (!parent->display().is_inline_outside() || !parent->display().is_flow_inside())
-                break;
-            if (is<InlineNode>(*parent)) {
-                auto& inline_node = const_cast<InlineNode&>(static_cast<InlineNode const&>(*parent));
-                auto line_paintable = inline_node.create_paintable_for_line_with_index(line_box_data.index);
-                line_paintable->add_fragment(fragment, line_box_data);
-                line_paintable->set_fragmentation_state(fragmentation_state);
-                if (auto const* used_values = try_get(inline_node))
-                    transfer_box_model_metrics(line_paintable->box_model(), *used_values);
-                if (!inline_node_paintables.contains(line_paintable.ptr())) {
-                    inline_node_paintables.set(line_paintable);
-                    inline_node.add_paintable(line_paintable);
-                }
-                return true;
-            }
-        }
-        return false;
-    };
+    Vector<NonnullRefPtr<Painting::PaintableWithLines>> blocks_with_inline_box_pieces;
 
     m_used_values_store.for_each([&](UsedValues& used_values) {
         auto& node = used_values.node();
 
         if (m_subtree_root && !m_subtree_root->is_inclusive_ancestor_of(node))
             return;
+
+        // Clearing on absence keeps saved inputs from a previous pass from surviving a pass
+        // that no longer laid the box out as absolutely positioned.
+        if (auto* layout_box = as_if<Box>(const_cast<NodeWithStyle&>(node))) {
+            if (auto const* abspos_layout_inputs = used_values.abspos_layout_inputs())
+                layout_box->set_saved_abspos_layout_inputs(*abspos_layout_inputs);
+            else
+                layout_box->clear_saved_abspos_layout_inputs();
+        }
 
         RefPtr<Painting::Paintable> paintable;
 
@@ -643,7 +342,7 @@ void LayoutState::commit(Box& root)
         if (!paintable)
             paintable = node.create_paintable();
 
-        node.add_paintable(paintable);
+        node.set_paintable(paintable);
 
         // For boxes, transfer all the state needed for painting.
         if (auto* paintable_box = paintable.ptr()) {
@@ -657,37 +356,34 @@ void LayoutState::commit(Box& root)
                 paintable_box->set_table_cell_coordinates(used_values.table_cell_coordinates().value());
 
             if (auto* paintable_with_lines = as_if<Painting::PaintableWithLines>(*paintable_box)) {
-                for (size_t line_index = 0; line_index < used_values.line_boxes.size(); ++line_index) {
-                    auto& line_box = used_values.line_boxes[line_index];
-                    auto line_box_data = line_box_data_for(line_box, line_index);
-                    auto first_fragment_continues_last_line_box = false;
-                    if (line_index > 0 && used_values.line_boxes[line_index - 1].fragments().size() > 0 && used_values.line_boxes[line_index].fragments().size() > 0) {
-                        first_fragment_continues_last_line_box = &used_values.line_boxes[line_index - 1].fragments().last().layout_node() == &used_values.line_boxes[line_index].fragments().first().layout_node();
-                    }
-                    auto last_fragment_is_continued_in_next_line_box = false;
-                    if (line_index < used_values.line_boxes.size() - 1 && used_values.line_boxes[line_index].fragments().size() > 0 && used_values.line_boxes[line_index + 1].fragments().size() > 0) {
-                        last_fragment_is_continued_in_next_line_box = &used_values.line_boxes[line_index].fragments().last().layout_node() == &used_values.line_boxes[line_index + 1].fragments().first().layout_node();
-                    }
+                auto& line_boxes = used_values.line_boxes;
+                Vector<Painting::LineRecord> lines;
+                lines.ensure_capacity(line_boxes.size());
+                for (size_t line_index = 0; line_index < line_boxes.size(); ++line_index) {
+                    auto const& line_box = line_boxes[line_index];
+
+                    auto first_fragment_index = paintable_with_lines->fragments().size();
                     for (auto const& fragment : line_box.fragments()) {
                         if (fragment.is_fully_truncated())
                             continue;
-                        auto fragmentation_state = Painting::Paintable::FragmentationState::Unfragmented;
-                        auto is_first_fragment = &line_box.fragments().first() == &fragment;
-                        auto is_last_fragment = &line_box.fragments().last() == &fragment;
-                        if (is_first_fragment && is_last_fragment && first_fragment_continues_last_line_box && last_fragment_is_continued_in_next_line_box) {
-                            fragmentation_state = Painting::Paintable::FragmentationState::HorizontalMiddle;
-                        } else if (is_first_fragment && first_fragment_continues_last_line_box) {
-                            fragmentation_state = Painting::Paintable::FragmentationState::HorizontalEnd;
-                        } else if (is_last_fragment && last_fragment_is_continued_in_next_line_box) {
-                            fragmentation_state = Painting::Paintable::FragmentationState::HorizontalStart;
-                        }
-
-                        auto did_relocate_fragment = try_to_relocate_fragment_in_inline_node(fragment, line_box_data, fragmentation_state);
-                        first_fragment_continues_last_line_box = false;
-                        if (!did_relocate_fragment)
-                            paintable_with_lines->add_fragment(fragment, line_box_data);
+                        paintable_with_lines->add_fragment(fragment, static_cast<u32>(line_index));
                     }
+
+                    lines.append({
+                        .rect = rect_for_line_box(line_box, used_values.content_width()),
+                        .fragment_count = static_cast<u32>(paintable_with_lines->fragments().size() - first_fragment_index),
+                    });
                 }
+                paintable_with_lines->set_lines(move(lines));
+                paintable_with_lines->set_inline_box_pieces(move(used_values.inline_box_pieces));
+                if (!paintable_with_lines->inline_box_pieces().is_empty())
+                    blocks_with_inline_box_pieces.append(*paintable_with_lines);
+
+                // Piece fragment ranges were counted against the same skip-fully-truncated
+                // fragment stream during inline layout; a divergence would let piece
+                // consumers read out of bounds.
+                for (auto const& piece : paintable_with_lines->inline_box_pieces())
+                    VERIFY(piece.first_fragment_index + piece.fragment_count <= paintable_with_lines->fragments().size());
             }
 
             if (auto* svg_graphics_paintable = as_if<Painting::SVGGraphicsPaintable>(paintable.ptr());
@@ -720,46 +416,21 @@ void LayoutState::commit(Box& root)
         }
     });
 
-    // Create paintables for inline nodes without fragments to make possible querying their geometry.
-    for (auto& inline_node : inline_nodes) {
-        if (inline_node->first_paintable())
-            continue;
-
-        auto line_paintable = inline_node->create_paintable_for_line_with_index(0);
-        inline_node->add_paintable(line_paintable);
-        inline_node_paintables.set(line_paintable.ptr());
-        if (auto const* used_values = try_get(*inline_node))
-            transfer_box_model_metrics(line_paintable->box_model(), *used_values);
-    }
-
-    // Ensure anonymous InlineNode ancestors of painted InlineNodes also get paintables. This handles cases like
-    // ::first-letter inside ::before, where the first-letter wrapper has a paintable but the ::before InlineNode above
-    // it does not.
-    for (auto const& paintable : inline_node_paintables.values()) {
-        for (auto const* ancestor = paintable->layout_node().parent(); ancestor; ancestor = ancestor->parent()) {
-            if (!is<InlineNode>(*ancestor) || ancestor->dom_node())
-                break;
-            auto& inline_ancestor = const_cast<InlineNode&>(static_cast<InlineNode const&>(*ancestor));
-            if (inline_ancestor.first_paintable())
-                break;
-            auto line_paintable = inline_ancestor.create_paintable_for_line_with_index(paintable->line_index());
-            inline_ancestor.add_paintable(line_paintable);
-            inline_node_paintables.set(line_paintable.ptr());
-            if (auto const* used_values = try_get(inline_ancestor))
-                transfer_box_model_metrics(line_paintable->box_model(), *used_values);
-        }
+    // Inline boxes that never went through inline layout (so they have no used values) still
+    // need a paintable so DOM geometry queries have something to answer from.
+    for (auto* fragmented_inline_node : fragmented_inline_nodes) {
+        if (!fragmented_inline_node->paintable())
+            fragmented_inline_node->set_paintable(fragmented_inline_node->create_paintable());
     }
 
     // Resolve relative positions for regular boxes (not line box fragments):
-    // NOTE: This needs to occur before fragments are transferred into the corresponding inline paintables, because
-    //       after this transfer, the containing_line_box_fragment will no longer be valid.
     m_used_values_store.for_each([&](UsedValues& used_values) {
         auto& node = const_cast<NodeWithStyle&>(used_values.node());
 
-        if (!node.is_box())
+        if (!node.is_box() || node.is_fragmented_inline())
             return;
 
-        auto paintable_ref = node.first_paintable();
+        auto paintable_ref = node.paintable();
         auto& paintable = *paintable_ref;
         CSSPixelPoint offset;
 
@@ -775,7 +446,7 @@ void LayoutState::commit(Box& root)
             // However, line box post-processing may remove fragments after we record this coordinate.
             if (containing_line_box_fragment.line_box_index < containing_block_used_values.line_boxes.size()) {
                 auto const& line_box = containing_block_used_values.line_boxes[containing_line_box_fragment.line_box_index];
-                paintable.set_containing_line_box_data(line_box_data_for(line_box, containing_line_box_fragment.line_box_index));
+                paintable.set_containing_line_box_index(containing_line_box_fragment.line_box_index);
                 if (containing_line_box_fragment.fragment_index < line_box.fragments().size())
                     offset = line_box.fragments()[containing_line_box_fragment.fragment_index].offset();
                 else
@@ -796,128 +467,13 @@ void LayoutState::commit(Box& root)
         paintable.set_offset(offset);
     });
 
-    build_paint_tree(root, parent_paintable.ptr());
+    build_paint_tree(root, parent_paintable.ptr(), insert_before_paintable.ptr());
 
     resolve_relative_positions();
 
-    // Measure size of paintables created for inline nodes.
-    for (auto const& weak_paintable_with_lines : inline_node_paintables) {
-        auto paintable_with_lines = weak_paintable_with_lines.strong_ref();
-        if (!paintable_with_lines)
-            continue;
-        if (!is<InlineNode>(paintable_with_lines->layout_node()))
-            continue;
-
-        if (paintable_with_lines->has_only_block_level_fragments()) {
-            paintable_with_lines->set_offset(paintable_with_lines->fragments().first().offset());
-            paintable_with_lines->set_content_size({});
-            continue;
-        }
-
-        Optional<CSSPixelPoint> offset;
-        CSSPixelSize size;
-        auto line_index = paintable_with_lines->line_index();
-        paintable_with_lines->for_each_in_inclusive_subtree_of_type<Painting::PaintableWithLines>([&](auto& paintable) {
-            if (paintable.line_index() != line_index)
-                return TraversalDecision::Continue;
-            if (is<BlockContainer>(paintable.layout_node()))
-                return TraversalDecision::SkipChildrenAndContinue;
-
-            auto const* used_values = try_get(paintable.layout_node_with_style_and_box_metrics());
-            if (&paintable != paintable_with_lines && used_values)
-                size.set_width(size.width() + used_values->margin_box_left() + used_values->margin_box_right());
-
-            auto const& fragments = paintable.fragments();
-            if (!fragments.is_empty()) {
-                auto use_fragment_offset = !offset.has_value() || (fragments.first().offset().x() < offset->x());
-                if (use_fragment_offset) {
-                    offset = fragments.first().offset();
-                    if (&paintable == paintable_with_lines->first_child() && used_values)
-                        offset->translate_by(-used_values->margin_box_left(), 0);
-                }
-            }
-            for (auto const& fragment : fragments)
-                size.set_width(size.width() + fragment.width());
-
-            return TraversalDecision::Continue;
-        });
-
-        if (offset.has_value()) {
-            if (!paintable_with_lines->fragments().is_empty())
-                offset.value().set_y(paintable_with_lines->fragments().first().offset().y());
-
-            // FIXME: If this paintable does not have any fragment we do no know the y offset. It should be where text should
-            // start if there had been any for this node. Pick y offset of the leftmost fragment in the inclusive subtree in the meantime.
-            paintable_with_lines->set_offset(offset.value());
-        }
-
-        if (!paintable_with_lines->fragments().is_empty()) {
-            for (auto const& fragment : paintable_with_lines->fragments())
-                size.set_height(max(size.height(), fragment.height()));
-        } else {
-            size.set_height(paintable_with_lines->layout_node().computed_values().line_height());
-        }
-
-        paintable_with_lines->set_content_size(size);
-    }
-
-    // Build a map from each containing block to the boxes it contains.
-    ContainedBoxesMap contained_boxes_map;
-    m_used_values_store.for_each([&](UsedValues& used_values) {
-        auto const* box = as_if<Box>(used_values.node());
-        if (!box || !box->paintable_box())
-            return;
-        if (auto const* containing_block = box->containing_block())
-            contained_boxes_map.ensure(containing_block).append(box);
-    });
-
-    // Measure overflow in scroll containers.
-    m_used_values_store.for_each([&](UsedValues& used_values) {
-        auto const* box = as_if<Box>(used_values.node());
-        if (!box)
-            return;
-        measure_scrollable_overflow(*box, contained_boxes_map);
-
-        // The scroll offset can become invalid if the scrollable overflow rectangle has changed after layout.
-        // For example, if the scroll container has been scrolled to the very end and is then resized to become larger
-        // (scrollable overflow rect become smaller), the scroll offset would be out of bounds.
-        auto& paintable_box = const_cast<Painting::Paintable&>(*box->paintable_box());
-        if (!paintable_box.scroll_offset().is_zero())
-            paintable_box.set_scroll_offset(paintable_box.scroll_offset());
-    });
-
-    m_used_values_store.for_each([&](UsedValues& used_values) {
-        auto& node = used_values.node();
-        for (auto& paintable : node.paintables()) {
-            auto* paintable_box = paintable.ptr();
-            if (!paintable_box)
-                continue;
-
-            if (node.is_sticky_position()) {
-                // https://drafts.csswg.org/css-position/#insets
-                // For sticky positioned boxes, the inset is instead relative to the relevant scrollport’s size.
-                // Negative values are allowed.
-
-                auto sticky_insets = make<Painting::StickyInsets>();
-                auto const& inset = node.computed_values().inset();
-
-                auto nearest_scrollable_ancestor = paintable_box->nearest_scrollable_ancestor();
-                CSSPixelSize scrollport_size;
-                if (nearest_scrollable_ancestor)
-                    scrollport_size = nearest_scrollable_ancestor->absolute_rect().size();
-
-                if (!inset.top().is_auto())
-                    sticky_insets->top = inset.top().to_px_or_zero(scrollport_size.height());
-                if (!inset.right().is_auto())
-                    sticky_insets->right = inset.right().to_px_or_zero(scrollport_size.width());
-                if (!inset.bottom().is_auto())
-                    sticky_insets->bottom = inset.bottom().to_px_or_zero(scrollport_size.height());
-                if (!inset.left().is_auto())
-                    sticky_insets->left = inset.left().to_px_or_zero(scrollport_size.width());
-                paintable_box->set_sticky_insets(move(sticky_insets));
-            }
-        }
-    });
+    // Piece rects are final only now that relative positions are resolved.
+    for (auto const& paintable_with_lines : blocks_with_inline_box_pieces)
+        paintable_with_lines->assign_inline_box_geometry();
 }
 
 LayoutState::UsedValues& LayoutState::UsedValues::operator=(UsedValues const& other)
@@ -945,6 +501,7 @@ LayoutState::UsedValues& LayoutState::UsedValues::operator=(UsedValues const& ot
     inset_top = other.inset_top;
     inset_bottom = other.inset_bottom;
     line_boxes = other.line_boxes;
+    inline_box_pieces = other.inline_box_pieces;
     first_baseline = other.first_baseline;
     last_baseline = other.last_baseline;
     containing_line_box_fragment = other.containing_line_box_fragment;
@@ -1201,16 +758,11 @@ void LayoutState::UsedValues::set_indefinite_content_height()
 void LayoutState::register_contained_abspos_child(Box const& target, Box const& child, StaticPositionRect const& static_position_rect)
 {
     auto& children = m_contained_abspos_children.ensure(&target);
-    // The same box can be encountered again when a subtree is intentionally laid out
-    // twice (percentage-height table cells); the fresh static position replaces the
-    // stale one instead of duplicating the entry. New entries are inserted in layout
-    // index order so consumption follows document order.
+    // Entries are inserted in layout index order so consumption follows document order.
     size_t insertion_index = children.size();
     for (size_t i = 0; i < children.size(); ++i) {
-        if (children[i].box == &child) {
-            children[i].static_position_rect = static_position_rect;
-            return;
-        }
+        // Every box is laid out at most once per state, so it can only be registered once.
+        VERIFY(children[i].box != &child);
         if (insertion_index == children.size() && child.layout_index() < children[i].box->layout_index())
             insertion_index = i;
     }

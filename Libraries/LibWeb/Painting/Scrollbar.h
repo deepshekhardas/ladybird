@@ -20,7 +20,7 @@ public:
 
     virtual bool contains(CSSPixelPoint position, ChromeMetrics const&) const override;
 
-    virtual MouseAction handle_pointer_event(FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position) override;
+    virtual MouseAction handle_pointer_event(Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position) override;
     virtual void mouse_enter() override;
     virtual void mouse_leave() override;
 
@@ -31,8 +31,8 @@ private:
     MouseAction mouse_move(CSSPixelPoint);
     MouseAction mouse_up(CSSPixelPoint, unsigned button);
     bool scroll_to_mouse_position(CSSPixelPoint);
+    virtual void did_detach_from_paintable() override;
 
-    WeakPtr<Paintable> m_paintable_box;
     Paintable::ScrollDirection m_direction;
     bool m_hovered { false };
     Optional<CSSPixels> m_thumb_grab_position;

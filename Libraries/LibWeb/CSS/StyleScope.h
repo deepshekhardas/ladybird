@@ -51,7 +51,7 @@ struct MatchingRule {
     // Helpers to deal with the fact that `rule` might be a CSSStyleRule or a CSSNestedDeclarations
     CSSStyleProperties const& declaration() const;
     SelectorList const& absolutized_selectors() const;
-    FlyString const& qualified_layer_name() const;
+    Utf16FlyString const& qualified_layer_name() const;
 
     void visit_edges(GC::Cell::Visitor&) const;
 };
@@ -89,6 +89,7 @@ struct RuleCache {
         Vector<MatchingRule> other_rules;
     };
     Array<PseudoElementRules, to_underlying(CSS::PseudoElement::KnownPseudoElementCount)> rules_by_pseudo_element;
+    u64 pseudo_element_rules_mask { 0 };
 
     HashMap<Utf16FlyString, NonnullRefPtr<Animations::KeyframeEffect::KeyFrameSet>> rules_by_animation_keyframes;
 
@@ -103,7 +104,7 @@ struct RuleCache {
 
 struct RuleCaches {
     RuleCache main;
-    HashMap<FlyString, NonnullOwnPtr<RuleCache>> by_layer;
+    HashMap<Utf16FlyString, NonnullOwnPtr<RuleCache>> by_layer;
 
     void visit_edges(GC::Cell::Visitor&);
 };
@@ -111,7 +112,7 @@ struct RuleCaches {
 struct StyleRuleCache {
     StyleRuleCache();
 
-    Vector<FlyString> qualified_layer_names_in_order;
+    Vector<Utf16FlyString> qualified_layer_names_in_order;
     SelectorInsights selector_insights;
     Array<OwnPtr<RuleCache>, to_underlying(PseudoClass::__Count)> pseudo_class_rule_cache;
     RuleCaches author_rule_cache;
@@ -129,6 +130,30 @@ struct StyleCache : public RefCounted<StyleCache> {
     OwnPtr<StyleInvalidationData> style_invalidation_data;
 
     void visit_edges(GC::Cell::Visitor&);
+};
+
+// Shared style caches for shadow-root scopes whose active stylesheets are the same ordered set of constructed
+// sheets. The cache contents only depend on the sheets and document-wide state, so all such scopes can use one
+// cache. Entries are validated against each sheet's shared-style-cache generation at lookup, so rule mutations and
+// media match-state flips (which bump the generation) make stale entries fall away lazily. Entries whose cache no
+// scope uses anymore get purged on insert, so abandoned sheet sets don't pin their caches for the document's
+// lifetime.
+class SheetSetStyleCacheRegistry {
+public:
+    NonnullRefPtr<StyleCache> ensure_style_cache_for_sheet_set(Vector<GC::Ref<CSSStyleSheet>> const& sheets);
+
+    void visit_edges(GC::Cell::Visitor&);
+
+private:
+    struct Entry {
+        Vector<GC::Ref<CSSStyleSheet>> sheets;
+        Vector<u64> sheet_generations;
+        NonnullRefPtr<StyleCache> style_cache;
+    };
+
+    static bool entry_is_current(Entry const&);
+
+    HashMap<u32, Vector<Entry>> m_entries_by_hash;
 };
 
 // A pure insertion cannot change interaction pseudo-class matching (:hover, :focus, etc): freshly inserted nodes
@@ -193,9 +218,7 @@ public:
     [[nodiscard]] bool may_have_has_selectors() const;
     [[nodiscard]] bool may_have_user_has_selectors() const;
     [[nodiscard]] bool may_have_user_pseudo_class_selectors(PseudoClass) const;
-    [[nodiscard]] bool have_has_selectors() const;
     [[nodiscard]] bool may_have_has_selectors_with_relative_selector_that_has_sibling_combinator() const;
-    [[nodiscard]] bool have_has_selectors_with_relative_selector_that_has_sibling_combinator() const;
     [[nodiscard]] bool have_size_container_queries() const;
 
     void for_each_active_css_style_sheet(Function<void(CSS::CSSStyleSheet&)> const& callback) const;
@@ -207,6 +230,8 @@ public:
     void schedule_ancestors_style_invalidation_due_to_presence_of_has(GC::Ref<DOM::Node>);
     void record_pending_has_invalidation_mutation_features(GC::Ref<DOM::Node>, GC::Ref<DOM::Node>, bool includes_descendants, HasMutationKind);
     void record_pending_has_invalidation_mutation_features(GC::Ref<DOM::Node>, Vector<CSS::InvalidationSet::Property> const&);
+    void did_schedule_pending_has_invalidation(size_t previous_size);
+    void node_was_adopted_from(DOM::Document& old_document);
 
     template<typename T>
     Optional<T> dereference_global_tree_scoped_reference(Function<Optional<T>(StyleScope const&)> const& callback) const;

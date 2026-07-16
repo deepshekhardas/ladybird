@@ -363,6 +363,7 @@ Application::~Application() = default;
 
 void Application::create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions& web_content_options)
 {
+    Settings::initialize(profile().paths().config);
     web_content_options.config_path = Settings::the()->directory();
 }
 
@@ -391,7 +392,7 @@ Core::EventLoop& Application::create_platform_event_loop()
     return event_loop;
 }
 
-BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Tab* parent_tab, Optional<u64> page_index)
+BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Tab* parent_tab, Optional<u64> page_index, ShowWindow show_window)
 {
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, parent_tab, move(page_index));
     set_active_window(*window);
@@ -409,14 +410,23 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
     }
 
     window->set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
-    if (configuration.maximized == true)
-        window->showMaximized();
-    else
-        window->show();
+    if (show_window == ShowWindow::Yes) {
+        if (configuration.maximized == true)
+            window->showMaximized();
+        else
+            window->show();
 
-    window->activateWindow();
-    window->raise();
-    if (should_focus_location_editor) {
+        window->activateWindow();
+        window->raise();
+    }
+
+    size_t initial_url_index = 0;
+    window->for_each_tab([&](Tab& tab) {
+        if (initial_url_index < initial_urls.size())
+            tab.navigate(initial_urls[initial_url_index++]);
+    });
+
+    if (should_focus_location_editor && show_window == ShowWindow::Yes) {
         QTimer::singleShot(0, window, [window] {
             if (auto* tab = window->current_tab())
                 tab->focus_location_editor();
@@ -429,6 +439,19 @@ void Application::set_active_window(BrowserWindow& window)
 {
     m_active_window = &window;
     update_macos_application_menu();
+}
+
+BrowserWindow* Application::non_private_window_if_any() const
+{
+    if (m_active_window && m_active_window->is_private() == WebView::IsPrivate::No)
+        return m_active_window;
+
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::No)
+            return window;
+    }
+
+    return nullptr;
 }
 
 WindowConfiguration Application::configuration_for_new_window() const

@@ -29,14 +29,16 @@
 #include <LibWeb/Clipboard/SystemClipboard.h>
 #include <LibWeb/Compositor/Types.h>
 #include <LibWeb/HTML/ActivateTab.h>
-#include <LibWeb/HTML/NavigableId.h>
+#include <LibWeb/HTML/CrossProcessId.h>
 #include <LibWebView/BookmarkStore.h>
+#include <LibWebView/BrowserProcess.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
 #include <LibWebView/PrivateBrowsing.h>
 #include <LibWebView/Process.h>
 #include <LibWebView/ProcessManager.h>
+#include <LibWebView/Profile.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/StorageJar.h>
 
@@ -66,7 +68,11 @@ public:
 
     static Application& the() { return *s_the; }
 
-    static Settings& settings() { return the().m_settings; }
+    static Settings& settings() { return *the().m_settings; }
+    static Profile const& profile() { return *the().m_profile; }
+    BrowserProcess& browser_process() { return *m_browser_process; }
+    bool should_exit_after_profile_coordination() const { return m_should_exit_after_profile_coordination; }
+    static AutocompleteService& autocomplete_service() { return *the().m_autocomplete_service; }
 
     static BrowserOptions const& browser_options() { return the().m_browser_options; }
     static RequestServerOptions const& request_server_options() { return the().m_request_server_options; }
@@ -82,7 +88,7 @@ public:
     virtual bool supports_client_side_window_decorations() const { return false; }
     void tab_settings_changed(Badge<ApplicationSettingsObserver>);
 
-    static BookmarkStore& bookmark_store() { return the().m_bookmark_store; }
+    static BookmarkStore& bookmark_store() { return *the().m_bookmark_store; }
     void update_bookmark_action_for_current_web_view();
     void bookmarks_changed(Badge<ApplicationBookmarkStoreObserver>);
     void show_bookmarks_bar_changed(Badge<ApplicationSettingsObserver>);
@@ -124,9 +130,10 @@ public:
         NonnullRefPtr<WebContentClient> client;
         u64 page_id { 0 };
     };
-    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Web::HTML::NavigableId root_navigable_id);
+    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Web::HTML::CrossProcessId root_navigable_id);
     u64 allocate_page_id();
-    Web::HTML::NavigableIdAllocator allocate_navigable_id_allocator();
+    Web::HTML::CrossProcessIdAllocator allocate_cross_process_id_allocator();
+    Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
 
     void maybe_close_private_browsing_session();
     void reset_private_browsing_session();
@@ -261,6 +268,7 @@ protected:
 
     virtual void create_platform_arguments(Core::ArgsParser&) { }
     virtual void create_platform_options(BrowserOptions&, RequestServerOptions&, WebContentOptions&) { }
+    virtual bool should_coordinate_browser_process() const { return true; }
     virtual Core::EventLoop& create_platform_event_loop();
 
     virtual Optional<ByteString> ask_user_for_download_path([[maybe_unused]] ByteString const& file) const { return {}; }
@@ -277,7 +285,7 @@ protected:
     Main::Arguments& arguments() { return m_arguments; }
 
 private:
-    ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(Optional<ViewImplementation&>, IsPrivate, u64 initial_page_id, Optional<Web::HTML::NavigableId> root_navigable_id = {});
+    ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(Optional<ViewImplementation&>, IsPrivate, u64 initial_page_id, Optional<Web::HTML::CrossProcessId> root_navigable_id = {});
     PrivateBrowsingSession& ensure_private_browsing_session();
     ErrorOr<void> launch_services();
     void launch_spare_web_content_process();
@@ -377,12 +385,16 @@ private:
 
     static Application* s_the;
 
-    Settings m_settings;
+    Optional<Profile> m_profile;
+    OwnPtr<Settings> m_settings;
+    OwnPtr<BrowserProcess> m_browser_process;
+    bool m_should_exit_after_profile_coordination { false };
     OwnPtr<ApplicationSettingsObserver> m_settings_observer;
 
-    BookmarkStore m_bookmark_store;
+    OwnPtr<BookmarkStore> m_bookmark_store;
     OwnPtr<ApplicationBookmarkStoreObserver> m_bookmark_store_observer;
     OwnPtr<HistoryStore> m_history_store;
+    OwnPtr<AutocompleteService> m_autocomplete_service;
 
     Main::Arguments m_arguments;
     BrowserOptions m_browser_options;
@@ -405,7 +417,8 @@ private:
     RefPtr<WebContentClient> m_spare_web_content_process;
     bool m_has_queued_task_to_launch_spare_web_content_process { false };
     u64 m_next_page_or_compositor_context_id { 1 };
-    u64 m_next_navigable_id_namespace { 1 };
+    u64 m_next_cross_process_id_namespace { 1 };
+    Web::HTML::CrossProcessIdAllocator m_ui_process_cross_process_id_allocator;
 
     RefPtr<Database::Database> m_database;
     RefPtr<Database::Database> m_history_database;

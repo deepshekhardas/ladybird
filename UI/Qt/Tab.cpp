@@ -725,17 +725,10 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
         m_hover_label->hide();
     };
 
-    view().on_load_start = [this]() {
-        set_loading(true);
+    view().on_loading_state_change = [this](bool is_loading) {
+        set_loading(is_loading);
     };
-
-    view().on_load_finish = [this](auto const&) {
-        set_loading(false);
-    };
-
-    view().on_web_content_crashed = [this] {
-        set_loading(false);
-    };
+    set_loading(view().is_loading());
 
     view().on_url_change = [this](auto const& url) {
         m_location_edit->set_url(url);
@@ -770,7 +763,7 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
     };
 
     view().on_request_alert = [this](auto const& message) {
-        m_dialog = new QMessageBox(QMessageBox::Icon::Warning, "Ladybird", qstring_from_ak_string(message), QMessageBox::StandardButton::Ok, &view());
+        m_dialog = new QMessageBox(QMessageBox::Icon::Warning, "Ladybird", qstring_from_utf16_string(message), QMessageBox::StandardButton::Ok, &view());
 
         QObject::connect(m_dialog, &QDialog::finished, this, [this]() {
             view().alert_closed();
@@ -781,7 +774,7 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
     };
 
     view().on_request_confirm = [this](auto const& message) {
-        m_dialog = new QMessageBox(QMessageBox::Icon::Question, "Ladybird", qstring_from_ak_string(message), QMessageBox::StandardButton::Ok | QMessageBox::StandardButton::Cancel, &view());
+        m_dialog = new QMessageBox(QMessageBox::Icon::Question, "Ladybird", qstring_from_utf16_string(message), QMessageBox::StandardButton::Ok | QMessageBox::StandardButton::Cancel, &view());
 
         QObject::connect(m_dialog, &QDialog::finished, this, [this](auto result) {
             view().confirm_closed(result == QMessageBox::StandardButton::Ok || result == QDialog::Accepted);
@@ -796,13 +789,13 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
 
         auto& dialog = static_cast<QInputDialog&>(*m_dialog);
         dialog.setWindowTitle("Ladybird");
-        dialog.setLabelText(qstring_from_ak_string(message));
-        dialog.setTextValue(qstring_from_ak_string(default_));
+        dialog.setLabelText(qstring_from_utf16_string(message));
+        dialog.setTextValue(qstring_from_utf16_string(default_));
 
         QObject::connect(m_dialog, &QDialog::finished, this, [this](auto result) {
             if (result == QDialog::Accepted) {
                 auto& dialog = static_cast<QInputDialog&>(*m_dialog);
-                view().prompt_closed(ak_string_from_qstring(dialog.textValue()));
+                view().prompt_closed(utf16_string_from_qstring(dialog.textValue()));
             } else {
                 view().prompt_closed({});
             }
@@ -815,7 +808,7 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
 
     view().on_request_set_prompt_text = [this](auto const& message) {
         if (m_dialog && is<QInputDialog>(*m_dialog))
-            static_cast<QInputDialog&>(*m_dialog).setTextValue(qstring_from_ak_string(message));
+            static_cast<QInputDialog&>(*m_dialog).setTextValue(qstring_from_utf16_string(message));
     };
 
     view().on_request_accept_dialog = [this]() {
@@ -1150,10 +1143,12 @@ void Tab::location_edit_return_pressed()
     if (text.isEmpty())
         return;
 
-    if (auto url = m_location_edit->url(); url.has_value())
+    if (auto url = m_location_edit->url(); url.has_value()) {
+        view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
         navigate(*url);
-    else
+    } else {
         view().load_navigation_error_page(ak_string_from_qstring(text));
+    }
 
     view().setFocus();
 }

@@ -43,6 +43,12 @@ public:
     virtual void parent_context_did_dimension_child_root_box() override;
 
 private:
+    struct MeasuredCellContent {
+        CSSPixels content_height;
+        CSSPixels first_baseline;
+    };
+    Optional<MeasuredCellContent> measure_cell_content(Box const&, LayoutState::UsedValues const&, AvailableSpace const& inner_available_space);
+
     CSSPixels run_caption_layout(CSS::CaptionSide, AvailableSpace const&);
     CSSPixels compute_capmin();
     void compute_constrainedness();
@@ -89,6 +95,7 @@ private:
     CSSPixels m_table_height { 0 };
     CSSPixels m_automatic_content_height { 0 };
     CSSPixelPoint m_pending_table_box_content_offset_in_wrapper {};
+    Optional<CSSPixels> m_min_border_box_height_from_flex_item;
 
     Optional<AvailableSpace> m_available_space;
     bool m_needs_fixed_mode_row_measurement { false };

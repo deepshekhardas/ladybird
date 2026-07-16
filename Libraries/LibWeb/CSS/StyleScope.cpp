@@ -6,6 +6,7 @@
  */
 
 #include <AK/StringBuilder.h>
+#include <AK/Utf16StringBuilder.h>
 #include <LibWeb/CSS/CSSConditionRule.h>
 #include <LibWeb/CSS/CSSContainerRule.h>
 #include <LibWeb/CSS/CSSGroupingRule.h>
@@ -127,24 +128,93 @@ StyleScope::StyleScope(GC::Ref<DOM::Node> node)
 {
 }
 
+bool SheetSetStyleCacheRegistry::entry_is_current(Entry const& entry)
+{
+    for (size_t i = 0; i < entry.sheets.size(); ++i) {
+        if (entry.sheets[i]->shared_style_cache_generation() != entry.sheet_generations[i])
+            return false;
+    }
+    return true;
+}
+
+static u32 hash_sheet_set(Vector<GC::Ref<CSSStyleSheet>> const& sheets)
+{
+    u32 hash = u64_hash(sheets.size());
+    for (auto const& sheet : sheets)
+        hash = pair_int_hash(hash, ptr_hash(sheet.ptr()));
+    return hash;
+}
+
+NonnullRefPtr<StyleCache> SheetSetStyleCacheRegistry::ensure_style_cache_for_sheet_set(Vector<GC::Ref<CSSStyleSheet>> const& sheets)
+{
+    auto hash = hash_sheet_set(sheets);
+    if (auto entries = m_entries_by_hash.get(hash); entries.has_value()) {
+        entries->remove_all_matching([](Entry const& entry) { return !entry_is_current(entry); });
+        for (auto& entry : *entries) {
+            if (entry.sheets == sheets)
+                return entry.style_cache;
+        }
+    }
+
+    // NB: Entries are only revalidated when their bucket is consulted, so purge entries registry-wide on every
+    //     insert: stale ones, and current ones whose cache no longer has any scope using it (the registry holds
+    //     the only reference). Otherwise abandoned sheet sets would keep their sheets and built caches alive
+    //     through visit_edges for the lifetime of the document. Inserts only happen once per distinct sheet set
+    //     and generation, so this walk stays rare.
+    m_entries_by_hash.remove_all_matching([](auto&, Vector<Entry>& entries) {
+        entries.remove_all_matching([](Entry const& entry) { return !entry_is_current(entry) || entry.style_cache->ref_count() == 1; });
+        return entries.is_empty();
+    });
+
+    Entry entry {
+        .sheets = sheets,
+        .sheet_generations = {},
+        .style_cache = StyleCache::create(),
+    };
+    entry.sheet_generations.ensure_capacity(sheets.size());
+    for (auto const& sheet : sheets)
+        entry.sheet_generations.append(sheet->shared_style_cache_generation());
+
+    auto style_cache = entry.style_cache;
+    m_entries_by_hash.ensure(hash).append(move(entry));
+    return style_cache;
+}
+
+void SheetSetStyleCacheRegistry::visit_edges(GC::Cell::Visitor& visitor)
+{
+    for (auto& [hash, entries] : m_entries_by_hash) {
+        for (auto& entry : entries) {
+            visitor.visit(entry.sheets);
+            entry.style_cache->visit_edges(visitor);
+        }
+    }
+}
+
 StyleCache& StyleScope::ensure_style_cache()
 {
     if (m_style_cache)
         return *m_style_cache;
 
-    if (auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node)) {
-        GC::Ptr<CSSStyleSheet> constructed_style_sheet;
-        bool saw_more_than_one_style_sheet = false;
+    if (auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node); shadow_root && !document().page().user_style().has_value()) {
+        Vector<GC::Ref<CSSStyleSheet>> sheets;
+        bool all_sheets_are_constructed = true;
         shadow_root->for_each_active_css_style_sheet([&](CSSStyleSheet& style_sheet) {
-            if (constructed_style_sheet) {
-                saw_more_than_one_style_sheet = true;
-                return;
-            }
-            constructed_style_sheet = style_sheet;
+            if (!style_sheet.constructed())
+                all_sheets_are_constructed = false;
+            else
+                sheets.append(style_sheet);
         });
 
-        if (constructed_style_sheet && !saw_more_than_one_style_sheet && constructed_style_sheet->constructed() && !document().page().user_style().has_value()) {
-            m_style_cache = constructed_style_sheet->shared_single_constructed_sheet_style_cache();
+        if (all_sheets_are_constructed && !sheets.is_empty()) {
+            if (sheets.size() == 1) {
+                m_style_cache = sheets.first()->shared_single_constructed_sheet_style_cache();
+                return *m_style_cache;
+            }
+
+            // OPTIMIZATION: Scopes whose active stylesheets are the same ordered set of constructed sheets can
+            //               share one cache, for the same reason the single-constructed-sheet cache above is
+            //               shareable: the contents only depend on the sheets and document-wide state.
+            m_style_cache = document().sheet_set_style_cache_registry().ensure_style_cache_for_sheet_set(sheets);
             return *m_style_cache;
         }
     }
@@ -168,6 +238,8 @@ void StyleScope::build_rule_cache()
     //               the shared cache itself (see CSSStyleSheet::invalidate_shared_style_cache()).
     if (style_cache.rule_cache)
         return;
+
+    ++document().style_invalidation_counters().scope_rule_cache_builds;
 
     style_cache.rule_cache = make<StyleRuleCache>();
     populate_rule_cache(*style_cache.rule_cache);
@@ -244,16 +316,16 @@ void StyleScope::build_user_style_sheet_if_needed()
     if (!user_style_source.has_value() && content_blocker_style_source.is_empty())
         return;
 
-    StringBuilder source;
+    Utf16StringBuilder source;
     if (user_style_source.has_value())
-        source.append(user_style_source.value());
+        source.append(user_style_source->utf16_view());
     if (!content_blocker_style_source.is_empty()) {
         if (!source.is_empty())
-            source.append('\n');
-        source.append(content_blocker_style_source);
+            source.append_ascii('\n');
+        source.append(content_blocker_style_source.utf16_view());
     }
 
-    m_user_style_sheet = GC::make_root(parse_css_stylesheet(CSS::Parser::ParsingParams(document()), source.to_string_without_validation()));
+    m_user_style_sheet = GC::make_root(parse_css_stylesheet(CSS::Parser::ParsingParams(document()), source.view()));
 }
 
 void StyleScope::build_rule_cache_if_needed() const
@@ -324,7 +396,7 @@ static CSSStyleSheet& svg_stylesheet()
 
 void StyleScope::for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, Function<void(CSS::CSSStyleSheet&, StyleSheetIdentifier const&)> const& callback)
 {
-    auto callback_with_identifier = [&](CSSStyleSheet& sheet, String url) {
+    auto callback_with_identifier = [&](CSSStyleSheet& sheet, Utf16String url) {
         StyleSheetIdentifier identifier {
             .type = StyleSheetIdentifier::Type::UserAgent,
             .url = move(url),
@@ -332,11 +404,11 @@ void StyleScope::for_each_user_agent_stylesheet(bool include_quirks_mode_stylesh
         callback(sheet, identifier);
     };
 
-    callback_with_identifier(default_stylesheet(), "CSS/Default.css"_string);
+    callback_with_identifier(default_stylesheet(), "CSS/Default.css"_utf16);
     if (include_quirks_mode_stylesheet)
-        callback_with_identifier(quirks_mode_stylesheet(), "CSS/QuirksMode.css"_string);
-    callback_with_identifier(mathml_stylesheet(), "MathML/Default.css"_string);
-    callback_with_identifier(svg_stylesheet(), "SVG/Default.css"_string);
+        callback_with_identifier(quirks_mode_stylesheet(), "CSS/QuirksMode.css"_utf16);
+    callback_with_identifier(mathml_stylesheet(), "MathML/Default.css"_utf16);
+    callback_with_identifier(svg_stylesheet(), "SVG/Default.css"_utf16);
 }
 
 Optional<StyleSheetIdentifier> StyleScope::user_agent_style_sheet_identifier(CSS::CSSStyleSheet const& style_sheet)
@@ -714,12 +786,25 @@ void StyleScope::collect_selector_insights(Selector const& selector, SelectorIns
 }
 
 struct LayerNode {
-    OrderedHashMap<FlyString, LayerNode> children {};
+    OrderedHashMap<Utf16FlyString, LayerNode> children {};
 };
 
-static void flatten_layer_names_tree(Vector<FlyString>& layer_names, StringView const& parent_qualified_name, FlyString const& name, LayerNode const& node)
+static Utf16FlyString make_qualified_layer_name(Utf16FlyString const& parent_qualified_name, Utf16FlyString const& name)
 {
-    FlyString qualified_name = parent_qualified_name.is_empty() ? name : MUST(String::formatted("{}.{}", parent_qualified_name, name));
+    if (parent_qualified_name.is_empty())
+        return name;
+
+    Utf16StringBuilder builder;
+    builder.append(parent_qualified_name);
+    builder.append_ascii('.');
+    builder.append(name);
+    auto qualified_name = builder.to_string();
+    return Utf16FlyString::from_utf16(qualified_name.utf16_view());
+}
+
+static void flatten_layer_names_tree(Vector<Utf16FlyString>& layer_names, Utf16FlyString const& parent_qualified_name, Utf16FlyString const& name, LayerNode const& node)
+{
+    auto qualified_name = make_qualified_layer_name(parent_qualified_name, name);
 
     for (auto const& item : node.children)
         flatten_layer_names_tree(layer_names, qualified_name, item.key, item.value);
@@ -731,12 +816,13 @@ void StyleScope::build_qualified_layer_names_cache(StyleRuleCache& rule_cache)
 {
     LayerNode root;
 
-    auto insert_layer_name = [&](FlyString const& internal_qualified_name) {
+    auto insert_layer_name = [&](Utf16FlyString const& internal_qualified_name) {
         auto* node = &root;
-        internal_qualified_name.bytes_as_string_view()
-            .for_each_split_view('.', SplitBehavior::Nothing, [&](StringView part) {
-                auto local_name = MUST(FlyString::from_utf8(part));
+        internal_qualified_name.view()
+            .for_each_split_view(u'.', SplitBehavior::Nothing, [&](Utf16View const& part) {
+                auto local_name = Utf16FlyString::from_utf16(part);
                 node = &node->children.ensure(local_name);
+                return IterationDecision::Continue;
             });
     };
 
@@ -795,7 +881,7 @@ void StyleScope::build_qualified_layer_names_cache(StyleRuleCache& rule_cache)
 
     // Now, produce a flat list of qualified names to use later
     rule_cache.qualified_layer_names_in_order.clear();
-    flatten_layer_names_tree(rule_cache.qualified_layer_names_in_order, ""sv, {}, root);
+    flatten_layer_names_tree(rule_cache.qualified_layer_names_in_order, {}, {}, root);
 }
 
 void StyleScope::invalidate_counter_style_cache()
@@ -1126,11 +1212,6 @@ bool StyleScope::may_have_user_pseudo_class_selectors(PseudoClass pseudo_class) 
     return may_have_user_pseudo_class_selectors;
 }
 
-bool StyleScope::have_has_selectors() const
-{
-    return rule_cache().selector_insights.has_has_selectors;
-}
-
 bool StyleScope::may_have_has_selectors_with_relative_selector_that_has_sibling_combinator() const
 {
     if (!has_valid_rule_cache()) {
@@ -1144,11 +1225,6 @@ bool StyleScope::may_have_has_selectors_with_relative_selector_that_has_sibling_
         return may_have_has_selectors_with_relative_selector_that_has_sibling_combinator;
     }
 
-    return rule_cache().selector_insights.has_has_selectors_with_relative_selector_that_has_sibling_combinator;
-}
-
-bool StyleScope::have_has_selectors_with_relative_selector_that_has_sibling_combinator() const
-{
     return rule_cache().selector_insights.has_has_selectors_with_relative_selector_that_has_sibling_combinator;
 }
 
@@ -1176,6 +1252,27 @@ void StyleScope::for_each_active_css_style_sheet(Function<void(CSS::CSSStyleShee
     }
 }
 
+// The document keeps a list of the scopes with pending :has() invalidations so flushes only examine those. The
+// scope must appear in that list exactly once, so only the transition from an empty pending map registers it.
+void StyleScope::did_schedule_pending_has_invalidation(size_t previous_size)
+{
+    if (previous_size == 0)
+        document().register_style_scope_with_pending_has_invalidations(m_node);
+    document().set_needs_invalidation_of_elements_affected_by_has();
+}
+
+void StyleScope::node_was_adopted_from(DOM::Document& old_document)
+{
+    // Pending :has() invalidations registered this scope with its old document. Move the registration to the new
+    // document so the next flush there picks the scope up; the scheduling paths only register a scope when its
+    // pending map goes from empty to non-empty, so they would never re-register it themselves.
+    if (m_pending_has_invalidations.is_empty())
+        return;
+    old_document.unregister_style_scope_with_pending_has_invalidations(m_node);
+    document().register_style_scope_with_pending_has_invalidations(m_node);
+    document().set_needs_invalidation_of_elements_affected_by_has();
+}
+
 void StyleScope::schedule_ancestors_style_invalidation_due_to_presence_of_has(GC::Ref<DOM::Node> node)
 {
     auto previous_size = m_pending_has_invalidations.size();
@@ -1183,7 +1280,7 @@ void StyleScope::schedule_ancestors_style_invalidation_due_to_presence_of_has(GC
     if (m_pending_has_invalidations.size() == previous_size)
         return;
     mutation_features.is_conservative = true;
-    document().set_needs_invalidation_of_elements_affected_by_has();
+    did_schedule_pending_has_invalidation(previous_size);
 }
 
 static void merge_pending_has_invalidation_mutation_features(PendingHasInvalidationMutationFeatures& target, PendingHasInvalidationMutationFeatures const& source)
@@ -1287,7 +1384,7 @@ void StyleScope::record_pending_has_invalidation_mutation_features(GC::Ref<DOM::
         return;
     }
     existing_features = move(features);
-    document().set_needs_invalidation_of_elements_affected_by_has();
+    did_schedule_pending_has_invalidation(previous_size);
 }
 
 void StyleScope::record_pending_has_invalidation_mutation_features(GC::Ref<DOM::Node> scheduled_node, Vector<CSS::InvalidationSet::Property> const& properties)
@@ -1300,7 +1397,7 @@ void StyleScope::record_pending_has_invalidation_mutation_features(GC::Ref<DOM::
         return;
     }
     existing_features = move(features);
-    document().set_needs_invalidation_of_elements_affected_by_has();
+    did_schedule_pending_has_invalidation(previous_size);
 }
 
 RefPtr<CSS::CounterStyle const> StyleScope::get_registered_counter_style(Utf16FlyString const& name) const

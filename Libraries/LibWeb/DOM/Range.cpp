@@ -127,6 +127,7 @@ void Range::update_associated_selection()
         return;
 
     document.reset_cursor_blink_cycle();
+    document.set_cursor_position_needs_repaint();
 
     // https://w3c.github.io/selection-api/#selectionchange-event
     // When the selection is dissociated with its range, associated with a new range, or the associated range's boundary
@@ -1318,7 +1319,7 @@ WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> Range::create_contextual_fragment
         HTML::relevant_global_object(*this),
         string,
         TrustedTypes::InjectionSink::Range_createContextualFragment,
-        TrustedTypes::Script.to_string()));
+        TrustedTypes::Script.view()));
 
     // 2. Let node be this's start node.
     GC::Ref<Node> node = *start_container();

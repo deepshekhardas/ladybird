@@ -92,9 +92,7 @@ void ViewportPaintable::finalize_async_scrolling_metadata_recording(DisplayListR
 void ViewportPaintable::reset_for_relayout()
 {
     PaintableWithLines::reset_for_relayout();
-    m_scroll_state.clear();
-    m_scroll_state_snapshot = {};
-    m_needs_to_refresh_scroll_state = true;
+    clear_scroll_state();
     m_paintable_boxes_with_auto_content_visibility.clear();
     m_visual_context_tree.clear();
     m_visual_context_tree_needs_compositor_update = false;
@@ -111,9 +109,12 @@ void ViewportPaintable::build_stacking_context_tree()
 {
     set_stacking_context(StackingContext::create(*this, nullptr, 0));
 
+    Vector<PaintableWithLines*> blocks_with_inline_box_pieces;
     size_t index_in_tree_order = 1;
     for_each_in_subtree_of_type<Paintable>([&](auto& paintable_box) {
         paintable_box.invalidate_stacking_context();
+        if (auto* paintable_with_lines = as_if<PaintableWithLines>(paintable_box); paintable_with_lines && !paintable_with_lines->inline_box_pieces().is_empty())
+            blocks_with_inline_box_pieces.append(paintable_with_lines);
         auto parent_context = paintable_box.enclosing_stacking_context();
         auto establishes_stacking_context = paintable_box.layout_node().establishes_stacking_context();
         if ((paintable_box.is_positioned() || establishes_stacking_context) && paintable_box.effective_z_index().value_or(0) == 0)
@@ -132,6 +133,9 @@ void ViewportPaintable::build_stacking_context_tree()
     });
 
     stacking_context()->sort();
+
+    for (auto* block : blocks_with_inline_box_pieces)
+        block->assign_fragment_ownership();
 }
 
 void ViewportPaintable::paint_all_phases(DisplayListRecordingContext& context)
@@ -142,39 +146,64 @@ void ViewportPaintable::paint_all_phases(DisplayListRecordingContext& context)
     context.display_list_recorder().restore();
 }
 
+void ViewportPaintable::precompute_sticky_constraints(ScrollFrameIndex sticky_frame_index, Paintable const& paintable_box)
+{
+    auto nearest_scrolling_ancestor_index = m_scroll_state.nearest_scrolling_ancestor(sticky_frame_index);
+    if (!nearest_scrolling_ancestor_index.value())
+        return;
+
+    auto const& scroll_ancestor_paintable = m_scroll_state.frame_at(nearest_scrolling_ancestor_index).paintable_box();
+    RefPtr<Paintable const> scroll_ancestor_paintable_ref = scroll_ancestor_paintable;
+    auto sticky_border_box_rect = paintable_box.absolute_border_box_rect();
+    RefPtr<Paintable const> containing_block_of_sticky = paintable_box.containing_block();
+
+    CSSPixelRect containing_block_region;
+    bool needs_parent_offset_adjustment = false;
+    if (containing_block_of_sticky == scroll_ancestor_paintable_ref) {
+        containing_block_region = { {}, containing_block_of_sticky->scrollable_overflow_rect()->size() };
+    } else {
+        containing_block_region = containing_block_of_sticky->absolute_border_box_rect()
+                                      .translated(-scroll_ancestor_paintable.absolute_rect().top_left());
+        needs_parent_offset_adjustment = true;
+    }
+
+    m_scroll_state.frame_at(sticky_frame_index).set_sticky_constraints({
+        .position_relative_to_scroll_ancestor = sticky_border_box_rect.top_left() - scroll_ancestor_paintable.absolute_rect().top_left(),
+        .border_box_size = sticky_border_box_rect.size(),
+        .scrollport_size = scroll_ancestor_paintable.absolute_rect().size(),
+        .containing_block_region = containing_block_region,
+        .needs_parent_offset_adjustment = needs_parent_offset_adjustment,
+        .insets = paintable_box.sticky_insets(),
+    });
+}
+
+void ViewportPaintable::refresh_sticky_constraints()
+{
+    m_scroll_state.for_each_sticky_frame([&](ScrollFrameIndex index, ScrollFrame& frame) {
+        precompute_sticky_constraints(index, frame.paintable_box());
+    });
+    m_needs_to_refresh_scroll_state = true;
+}
+
+void ViewportPaintable::clear_scroll_state()
+{
+    m_scroll_state.clear();
+    m_scroll_state_snapshot = {};
+    m_needs_to_refresh_scroll_state = true;
+}
+
+void ViewportPaintable::reassign_scroll_frames()
+{
+    clear_scroll_state();
+    assign_scroll_frames();
+}
+
 void ViewportPaintable::assign_scroll_frames()
 {
-    auto precompute_sticky_constraints = [&](ScrollFrameIndex sticky_frame_index, Paintable const& paintable_box) {
-        auto nearest_scrolling_ancestor_index = m_scroll_state.nearest_scrolling_ancestor(sticky_frame_index);
-        if (!nearest_scrolling_ancestor_index.value())
-            return;
-
-        auto const& scroll_ancestor_paintable = m_scroll_state.frame_at(nearest_scrolling_ancestor_index).paintable_box();
-        RefPtr<Paintable const> scroll_ancestor_paintable_ref = scroll_ancestor_paintable;
-        auto sticky_border_box_rect = paintable_box.absolute_border_box_rect();
-        RefPtr<Paintable const> containing_block_of_sticky = paintable_box.containing_block();
-
-        CSSPixelRect containing_block_region;
-        bool needs_parent_offset_adjustment = false;
-        if (containing_block_of_sticky == scroll_ancestor_paintable_ref) {
-            containing_block_region = { {}, containing_block_of_sticky->scrollable_overflow_rect()->size() };
-        } else {
-            containing_block_region = containing_block_of_sticky->absolute_border_box_rect()
-                                          .translated(-scroll_ancestor_paintable.absolute_rect().top_left());
-            needs_parent_offset_adjustment = true;
-        }
-
-        m_scroll_state.frame_at(sticky_frame_index).set_sticky_constraints({
-            .position_relative_to_scroll_ancestor = sticky_border_box_rect.top_left() - scroll_ancestor_paintable.absolute_rect().top_left(),
-            .border_box_size = sticky_border_box_rect.size(),
-            .scrollport_size = scroll_ancestor_paintable.absolute_rect().size(),
-            .containing_block_region = containing_block_region,
-            .needs_parent_offset_adjustment = needs_parent_offset_adjustment,
-            .insets = paintable_box.sticky_insets(),
-        });
-    };
-
     for_each_in_inclusive_subtree_of_type<Paintable>([&](auto& paintable_box) {
+        paintable_box.set_enclosing_scroll_frame_index({});
+        paintable_box.set_own_scroll_frame_index({});
+
         ScrollFrameIndex sticky_scroll_frame_index;
         if (paintable_box.is_sticky_position() && paintable_box.has_sticky_insets()) {
             auto parent_index = paintable_box.nearest_scroll_frame_index();
@@ -269,6 +298,9 @@ void ViewportPaintable::refresh_scroll_state()
         return;
     m_needs_to_refresh_scroll_state = false;
 
+    // https://drafts.csswg.org/css-position/#sticky-pos
+    // Sticky positioning is similar to relative positioning except the offsets are automatically calculated
+    // in reference to the nearest scrollport.
     m_scroll_state.for_each_sticky_frame([&](auto idx, auto& frame) {
         auto nearest_scrolling_ancestor_index = m_scroll_state.nearest_scrolling_ancestor(idx);
         if (!nearest_scrolling_ancestor_index.value() || !frame.has_sticky_constraints())
@@ -278,12 +310,10 @@ void ViewportPaintable::refresh_scroll_state()
         auto const& sticky_insets = sticky_data.insets;
         auto const& scroll_ancestor_paintable = m_scroll_state.frame_at(nearest_scrolling_ancestor_index).paintable_box();
 
-        // For nested sticky elements, the parent sticky's offset is applied via cumulative_offset.
-        // We need to adjust all position calculations to account for this, so we work in the
-        // coordinate space where the parent sticky is at its current (offset) position.
-        CSSPixelPoint parent_sticky_offset;
-        if (auto parent_idx = frame.parent_index(); parent_idx.value() && m_scroll_state.frame_at(parent_idx).is_sticky())
-            parent_sticky_offset = m_scroll_state.cumulative_offset(parent_idx);
+        // NB: For nested sticky elements, work in the coordinate space where the sticky ancestors are
+        //     at their current positions. The scrolling ancestor's offset is already represented by
+        //     scrollport_rect and must not be applied to the sticky position a second time.
+        auto parent_sticky_offset = m_scroll_state.cumulative_sticky_offset(frame.parent_index());
 
         auto sticky_position_in_ancestor = sticky_data.position_relative_to_scroll_ancestor + parent_sticky_offset;
 
@@ -356,7 +386,7 @@ void ViewportPaintable::recompute_selection_states(DOM::Range& range)
             return;
         }
         if (auto* layout_node = container.unsafe_layout_node()) {
-            if (auto paintable = layout_node->first_paintable())
+            if (auto paintable = layout_node->paintable())
                 paintable->set_selection_state(state);
         }
     };

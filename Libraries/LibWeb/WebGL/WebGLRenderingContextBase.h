@@ -8,6 +8,8 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Checked.h>
+#include <AK/Utf16String.h>
+#include <AK/Utf16View.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/DataView.h>
 #include <LibJS/Runtime/TypedArray.h>
@@ -70,10 +72,15 @@ public:
     // https://immersive-web.github.io/webxr/#dom-webglrenderingcontextbase-makexrcompatible
     GC::Ref<WebIDL::Promise> make_xr_compatible();
 
-    Optional<Vector<String>> get_supported_extensions();
-    JS::Object* get_extension(String const& name);
+    Optional<Vector<Utf16String>> get_supported_extensions();
+    JS::Object* get_extension(Utf16String const& name);
 
     void enable_compressed_texture_format(WebIDL::UnsignedLong format);
+
+    // Holds a WebGLVertexArrayObject for WebGL2 contexts, or a WebGLVertexArrayObjectOES for WebGL1 contexts with the
+    // OES_vertex_array_object extension enabled.
+    GC::Ptr<WebGLObject> current_vertex_array_binding() const { return m_current_vertex_array; }
+    void set_current_vertex_array_binding(GC::Ptr<WebGLObject> vertex_array) { m_current_vertex_array = vertex_array; }
 
 protected:
     WebGLRenderingContextBase(JS::Realm&);
@@ -266,6 +273,17 @@ protected:
         return result;
     }
 
+    static Vector<GLchar> null_terminated_utf8_string(Utf16View string)
+    {
+        auto utf8_string = MUST(string.to_utf8());
+        return null_terminated_string(utf8_string.bytes_as_string_view());
+    }
+
+    static Utf16String utf16_string_from_gl_string(void const* data, size_t length)
+    {
+        return Utf16String::from_utf8_without_validation({ reinterpret_cast<char const*>(data), length });
+    }
+
     GLenum get_error_value();
     void set_error(GLenum error);
     void reset_context_state_after_loss();
@@ -290,6 +308,8 @@ protected:
     //      video is still converted to rec709 RGB data, but not then converted to e.g. srgb RGB data) The initial value is
     //      BROWSER_DEFAULT_WEBGL.
     GLenum m_unpack_colorspace_conversion { BROWSER_DEFAULT_WEBGL };
+
+    GC::Ptr<WebGLObject> m_current_vertex_array;
 
 private:
     GLenum m_error { 0 };

@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include <AK/DoublyLinkedList.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
@@ -36,6 +35,11 @@ public:                                            \
     }
 
 class InlineNode;
+
+enum class LayoutUpdatePropagation : u8 {
+    ThroughAncestors,
+    BoundarySelfOnly,
+};
 
 enum class LayoutMode {
     // Normal layout. No min-content or max-content constraints applied.
@@ -69,8 +73,17 @@ public:
     DOM::Element* pseudo_element_generator();
 
     bool needs_layout_update() const { return m_needs_layout_update; }
-    void set_needs_layout_update(DOM::SetNeedsLayoutReason);
-    void reset_needs_layout_update() { m_needs_layout_update = false; }
+
+    // Set when a style change altered geometry-determining properties of this node itself, so
+    // a partial relayout must re-resolve its own size and position instead of reusing them.
+    bool needs_own_geometry_update() const { return m_needs_own_geometry_update; }
+    void set_needs_own_geometry_update() { m_needs_own_geometry_update = true; }
+    void set_needs_layout_update(DOM::SetNeedsLayoutReason, LayoutUpdatePropagation = LayoutUpdatePropagation::ThroughAncestors);
+    void reset_needs_layout_update()
+    {
+        m_needs_layout_update = false;
+        m_needs_own_geometry_update = false;
+    }
 
     bool is_generated_for_pseudo_element() const { return m_generated_for.has_value(); }
     Optional<CSS::PseudoElement> generated_for_pseudo_element() const { return m_generated_for; }
@@ -79,24 +92,10 @@ public:
     bool is_generated_for_backdrop_pseudo_element() const { return m_generated_for == CSS::PseudoElement::Backdrop; }
     void set_generated_for(CSS::PseudoElement type, DOM::Element&);
 
-    using PaintableList = DoublyLinkedList<NonnullRefPtr<Painting::Paintable>>;
-
-    RefPtr<Painting::Paintable> first_paintable()
-    {
-        if (m_paintable.is_empty())
-            return nullptr;
-        return m_paintable.first();
-    }
-    RefPtr<Painting::Paintable const> first_paintable() const
-    {
-        if (m_paintable.is_empty())
-            return nullptr;
-        return m_paintable.first();
-    }
-    PaintableList& paintables() { return m_paintable; }
-    PaintableList const& paintables() const { return m_paintable; }
-    void add_paintable(RefPtr<Painting::Paintable>);
-    void clear_paintables();
+    RefPtr<Painting::Paintable> paintable() { return m_paintable; }
+    RefPtr<Painting::Paintable const> paintable() const { return m_paintable; }
+    void set_paintable(RefPtr<Painting::Paintable>);
+    void clear_paintable();
     void prepare_for_detach_from_layout_tree();
     void prepare_subtree_for_detach_from_layout_tree();
 
@@ -129,6 +128,8 @@ public:
     bool is_replaced_element() const;
     bool has_replaced_element_table_display_adjustment() const;
     bool is_atomic_inline() const;
+    bool is_fragmented_inline() const;
+    NodeWithStyleAndBoxModelMetrics const* nearest_fragmented_inline_ancestor() const;
     bool is_transformable() const;
 
     bool is_out_of_flow(FormattingContext const&) const;
@@ -283,7 +284,7 @@ private:
     friend class NodeWithStyle;
 
     GC::Weak<DOM::Node> m_dom_node;
-    PaintableList m_paintable;
+    RefPtr<Painting::Paintable> m_paintable;
 
     Box* m_containing_block { nullptr };
 
@@ -307,6 +308,7 @@ private:
     bool m_is_body { false };
 
     bool m_needs_layout_update { false };
+    bool m_needs_own_geometry_update { false };
 
     Optional<CSS::PseudoElement> m_generated_for;
 

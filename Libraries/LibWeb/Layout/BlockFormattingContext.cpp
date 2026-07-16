@@ -33,13 +33,6 @@
 
 namespace Web::Layout {
 
-static CSSPixels distance_between_marker_and_list_item(ListItemMarkerBox const& marker)
-{
-    if (marker.text().has_value())
-        return 0;
-    return CSSPixels::nearest_value_for(.5f * marker.first_available_font().pixel_size());
-}
-
 BlockFormattingContext::BlockFormattingContext(LayoutState& state, LayoutMode layout_mode, BlockContainer const& root, FormattingContext* parent)
     : FormattingContext(Type::Block, layout_mode, state, root, parent)
 {
@@ -901,33 +894,41 @@ void BlockFormattingContext::layout_inline_children(BlockContainer const& block_
         // NOTE: min-width or max-width for boxes with inline children can only be applied after inside layout
         //       is done and width of box content is known
         auto used_width_px = context.automatic_content_width();
-        // https://www.w3.org/TR/css-sizing-3/#sizing-values
-        // Percentages are resolved against the width/height, as appropriate, of the box’s containing block.
-        auto containing_block_width = layout_input.containing_block_constraints.percentage_basis_width.value_or(0);
-        auto available_width = AvailableSize::make_definite(containing_block_width);
-        if (!should_treat_max_width_as_none(block_container, available_space.width, layout_input.containing_block_constraints)) {
-            auto max_width_px = calculate_inner_width(block_container, available_width, block_container.computed_values().max_width(), layout_input.containing_block_constraints);
-            if (used_width_px > max_width_px)
-                used_width_px = max_width_px;
-        }
+        // NOTE: Min and max constraints are not applied to a box that is being sized under an intrinsic
+        //       sizing constraint: per css-sizing-3, min/max-width affect a box's intrinsic size
+        //       *contributions*, and the callers of calculate_{min,max}_content_width() apply them.
+        //       Applying them here would bake the box's own min/max-width into its measured intrinsic
+        //       size, and the border-box adjustment would consume border/padding that measurement
+        //       state does not have.
+        if (block_container_state.width_constraint == SizeConstraint::None) {
+            // https://www.w3.org/TR/css-sizing-3/#sizing-values
+            // Percentages are resolved against the width/height, as appropriate, of the box’s containing block.
+            auto containing_block_width = layout_input.containing_block_constraints.percentage_basis_width.value_or(0);
+            auto available_width = AvailableSize::make_definite(containing_block_width);
+            if (!should_treat_max_width_as_none(block_container, available_space.width, layout_input.containing_block_constraints)) {
+                auto max_width_px = calculate_inner_width(block_container, available_width, block_container.computed_values().max_width(), layout_input.containing_block_constraints);
+                if (used_width_px > max_width_px)
+                    used_width_px = max_width_px;
+            }
 
-        auto should_treat_min_width_as_auto = [&] {
-            auto const& available_width = available_space.width;
-            auto const& min_width = block_container.computed_values().min_width();
-            if (min_width.is_auto())
-                return true;
-            if (min_width.is_fit_content() && available_width.is_intrinsic_sizing_constraint())
-                return true;
-            if (min_width.is_max_content() && available_width.is_max_content())
-                return true;
-            if (min_width.is_min_content() && available_width.is_min_content())
-                return true;
-            return false;
-        }();
-        if (!should_treat_min_width_as_auto) {
-            auto min_width_px = calculate_inner_width(block_container, available_width, block_container.computed_values().min_width(), layout_input.containing_block_constraints);
-            if (used_width_px < min_width_px)
-                used_width_px = min_width_px;
+            auto should_treat_min_width_as_auto = [&] {
+                auto const& available_width = available_space.width;
+                auto const& min_width = block_container.computed_values().min_width();
+                if (min_width.is_auto())
+                    return true;
+                if (min_width.is_fit_content() && available_width.is_intrinsic_sizing_constraint())
+                    return true;
+                if (min_width.is_max_content() && available_width.is_max_content())
+                    return true;
+                if (min_width.is_min_content() && available_width.is_min_content())
+                    return true;
+                return false;
+            }();
+            if (!should_treat_min_width_as_auto) {
+                auto min_width_px = calculate_inner_width(block_container, available_width, block_container.computed_values().min_width(), layout_input.containing_block_constraints);
+                if (used_width_px < min_width_px)
+                    used_width_px = min_width_px;
+            }
         }
         block_container_state.set_content_width(used_width_px);
         block_container_state.set_content_height(context.automatic_content_height());
@@ -1115,7 +1116,7 @@ void BlockFormattingContext::layout_block_level_box(Box const& box, BlockContain
     if (box_state.has_definite_height() || box_is_html_element_in_quirks_mode)
         resolve_used_height_if_treated_as_auto(box, available_space, layout_input.containing_block_constraints);
 
-    auto independent_formatting_context = create_independent_formatting_context_if_needed(m_state, m_layout_mode, box);
+    auto independent_formatting_context = create_independent_formatting_context_if_needed(m_state, m_layout_mode, box, this);
 
     if (!independent_formatting_context && !is<BlockContainer>(box)) {
         dbgln("FIXME: Block-level box is not BlockContainer but does not create formatting context: {}", box.debug_description());
@@ -1162,7 +1163,7 @@ void BlockFormattingContext::layout_block_level_box(Box const& box, BlockContain
     }
 
     if (is_list_item_box_without_css_content && list_item_box->marker()) {
-        ensure_sizes_correct_for_left_offset_calculation(*list_item_box);
+        dimension_list_item_marker(*list_item_box->marker());
 
         auto const& marker = *list_item_box->marker();
         if (marker.list_style_position() == CSS::ListStylePosition::Inside
@@ -1234,7 +1235,13 @@ void BlockFormattingContext::layout_block_level_box(Box const& box, BlockContain
 
         make_button_content_box_definite(box, available_space, layout_input.containing_block_constraints, measured_content_height);
 
-        independent_formatting_context->run(layout_input.for_child_formatting_context(inner_available_space));
+        auto inside_layout_input = [&] {
+            auto input = layout_input.for_child_formatting_context(inner_available_space);
+            if (table_formatting_context && layout_input.table_grid_min_border_box_height.has_value())
+                return input.with_table_grid_min_border_box_height(*layout_input.table_grid_min_border_box_height);
+            return input;
+        }();
+        independent_formatting_context->run(inside_layout_input);
         if (table_formatting_context)
             pending_position = table_formatting_context->pending_table_box_content_offset_in_wrapper();
         if (is<TableWrapper>(block_container) && box.display().is_table_inside()) {
@@ -1319,7 +1326,7 @@ void BlockFormattingContext::layout_block_level_children(BlockContainer const& b
     // through to the table box unchanged.
     auto child_layout_input = [&]() -> LayoutInput {
         if (is<TableWrapper>(block_container))
-            return LayoutInput { available_space_for_children, layout_input.containing_block_constraints, layout_input.content_box_position_in_bfc_root };
+            return LayoutInput { available_space_for_children, layout_input.containing_block_constraints, layout_input.content_box_position_in_bfc_root, layout_input.table_grid_min_border_box_height };
         else
             return layout_input_for_child_context(m_state.get(block_container), layout_input, available_space_for_children);
     }();
@@ -1616,36 +1623,6 @@ void BlockFormattingContext::layout_floating_box(Box const& box, BlockContainer 
 
     if (independent_formatting_context)
         independent_formatting_context->parent_context_did_dimension_child_root_box();
-}
-
-void BlockFormattingContext::ensure_sizes_correct_for_left_offset_calculation(ListItemBox const& list_item_box)
-{
-    if (!list_item_box.marker())
-        return;
-
-    auto& marker = *list_item_box.marker();
-    auto& marker_state = m_state.get_mutable(marker);
-
-    // If an image is used, the marker's dimensions are the same as the image.
-    if (auto const* list_style_image = marker.list_style_image()) {
-        marker_state.set_content_width(list_style_image->natural_width(marker.document()).value_or(0));
-        marker_state.set_content_height(list_style_image->natural_height(marker.document()).value_or(0));
-        return;
-    }
-
-    CSSPixels marker_size = marker.relative_size();
-    marker_state.set_content_height(marker_size);
-
-    // Text markers use text metrics to determine their width; other markers use square dimensions.
-    auto const& marker_font = marker.first_available_font();
-    auto marker_text = marker.text();
-    if (marker_text.has_value()) {
-        // FIXME: Use per-code-point fonts to measure text.
-        auto text_width = marker_font.width(Utf16String::from_utf8(marker_text.value()));
-        marker_state.set_content_width(CSSPixels::nearest_value_for(text_width));
-    } else {
-        marker_state.set_content_width(marker_size);
-    }
 }
 
 void BlockFormattingContext::layout_list_item_marker(ListItemBox const& list_item_box, SpaceUsedByFloats const& inline_space_used_before_list_item_elements_formatted)

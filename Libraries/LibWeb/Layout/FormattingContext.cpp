@@ -10,6 +10,7 @@
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -22,6 +23,7 @@
 #include <LibWeb/Layout/FormattingContext.h>
 #include <LibWeb/Layout/GridFormattingContext.h>
 #include <LibWeb/Layout/InlineNode.h>
+#include <LibWeb/Layout/ListItemMarkerBox.h>
 #include <LibWeb/Layout/ReplacedBox.h>
 #include <LibWeb/Layout/ReplacedWithChildrenFormattingContext.h>
 #include <LibWeb/Layout/SVGFormattingContext.h>
@@ -185,7 +187,7 @@ static bool is_text_control_input(HTML::HTMLInputElement const& input_element)
     }
 }
 
-static Optional<CSS::SizeWithAspectRatio> appearance_none_text_input_auto_content_box_size(Box const& box)
+static Optional<CSS::SizeWithAspectRatio> default_preferred_size_for_appearance_none_text_input(Box const& box)
 {
     if (box.computed_values().appearance() != CSS::Appearance::None)
         return {};
@@ -194,13 +196,24 @@ static Optional<CSS::SizeWithAspectRatio> appearance_none_text_input_auto_conten
     if (!input_element || !is_text_control_input(*input_element))
         return {};
 
-    // https://drafts.csswg.org/css-ui/#appearance-switching
-    // "Widgets must not have their native appearance, and instead must have their primitive appearance."
+    // https://drafts.csswg.org/css-ui-4/#appearance-switching
+    // The element is rendered following the usual rules of CSS. Replaced elements other than widgets are not affected
+    // by this and remain replaced elements. Widgets must not have their native appearance, and instead must have their
+    // primitive appearance.
     //
-    // https://html.spec.whatwg.org/multipage/input.html#the-size-attribute
-    // "The size attribute gives the number of characters that, in a visual rendering, the user agent is to allow the
-    // user to see while editing the element's value."
-    return TextInputBox::auto_content_box_size_for_text_control(*input_element, box);
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+    // An input element whose type attribute is in one of the above states is an element with default preferred size,
+    // and user agents are expected to apply the 'field-sizing' CSS property to the element.
+    return TextInputBox::default_preferred_size_for_text_control(*input_element, box);
+}
+
+static CSS::SizeWithAspectRatio intrinsic_size_for_replaced_sizing(Box const& box)
+{
+    auto intrinsic_size = box.auto_content_box_size();
+    if (intrinsic_size.has_width() || intrinsic_size.has_height() || intrinsic_size.has_aspect_ratio())
+        return intrinsic_size;
+
+    return default_preferred_size_for_appearance_none_text_input(box).value_or(intrinsic_size);
 }
 
 FormattingContext::FormattingContext(Type type, LayoutMode layout_mode, LayoutState& state, Box const& context_box, FormattingContext* parent)
@@ -217,6 +230,36 @@ FormattingContext::~FormattingContext() = default;
 void FormattingContext::place_child(Box const& child, CSSPixelPoint content_offset)
 {
     m_state.get_mutable(child).place(content_offset);
+}
+
+void FormattingContext::dimension_list_item_marker(ListItemMarkerBox const& marker)
+{
+    auto& marker_state = m_state.get_mutable(marker);
+
+    if (auto const* list_style_image = marker.list_style_image()) {
+        marker_state.set_content_width(list_style_image->natural_width(marker.document()).value_or(0));
+        marker_state.set_content_height(list_style_image->natural_height(marker.document()).value_or(0));
+        return;
+    }
+
+    auto marker_size = marker.relative_size();
+    marker_state.set_content_height(marker_size);
+
+    auto const& marker_font = marker.first_available_font();
+    if (auto marker_text = marker.text(); marker_text.has_value()) {
+        // FIXME: Use per-code-point fonts to measure text.
+        auto text_width = marker_font.width(marker_text.value());
+        marker_state.set_content_width(CSSPixels::nearest_value_for(text_width));
+    } else {
+        marker_state.set_content_width(marker_size);
+    }
+}
+
+CSSPixels FormattingContext::distance_between_marker_and_list_item(ListItemMarkerBox const& marker)
+{
+    if (marker.text().has_value())
+        return 0;
+    return CSSPixels::nearest_value_for(.5f * marker.first_available_font().pixel_size());
 }
 
 bool FormattingContext::computed_height_establishes_definite_containing_block_height(CSS::Size const& computed_height)
@@ -333,6 +376,11 @@ bool FormattingContext::creates_block_formatting_context(Box const& box)
         // The element is expected to establish a new block formatting context.
         return true;
 
+    // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+    // An element using button layout establishes a new formatting context for its contents.
+    if (auto const* html_element = as_if<HTML::HTMLElement>(box.dom_node()); html_element && html_element->uses_button_layout())
+        return true;
+
     return false;
 }
 
@@ -436,7 +484,7 @@ struct DummyFormattingContext : public FormattingContext {
     virtual void run(LayoutInput const&) override { }
 };
 
-OwnPtr<FormattingContext> FormattingContext::create_independent_formatting_context_if_needed(LayoutState& state, LayoutMode layout_mode, Box const& child_box)
+OwnPtr<FormattingContext> FormattingContext::create_independent_formatting_context_if_needed(LayoutState& state, LayoutMode layout_mode, Box const& child_box, FormattingContext* parent)
 {
     auto type = formatting_context_type_created_by_box(child_box);
     if (!type.has_value())
@@ -444,17 +492,17 @@ OwnPtr<FormattingContext> FormattingContext::create_independent_formatting_conte
 
     switch (type.value()) {
     case Type::Block:
-        return make<BlockFormattingContext>(state, layout_mode, as<BlockContainer>(child_box), this);
+        return make<BlockFormattingContext>(state, layout_mode, as<BlockContainer>(child_box), parent);
     case Type::SVG:
-        return make<SVGFormattingContext>(state, layout_mode, child_box, this);
+        return make<SVGFormattingContext>(state, layout_mode, child_box, parent);
     case Type::Flex:
-        return make<FlexFormattingContext>(state, layout_mode, child_box, this);
+        return make<FlexFormattingContext>(state, layout_mode, child_box, parent);
     case Type::Grid:
-        return make<GridFormattingContext>(state, layout_mode, child_box, this);
+        return make<GridFormattingContext>(state, layout_mode, child_box, parent);
     case Type::Table:
-        return make<TableFormattingContext>(state, layout_mode, child_box, this);
+        return make<TableFormattingContext>(state, layout_mode, child_box, parent);
     case Type::ReplacedWithChildren:
-        return make<ReplacedWithChildrenFormattingContext>(state, layout_mode, child_box, this);
+        return make<ReplacedWithChildrenFormattingContext>(state, layout_mode, child_box, parent);
     case Type::InternalReplaced:
         return make<ReplacedFormattingContext>(state, layout_mode, child_box);
     case Type::InternalDummy:
@@ -468,9 +516,9 @@ OwnPtr<FormattingContext> FormattingContext::create_independent_formatting_conte
     }
 }
 
-NonnullOwnPtr<FormattingContext> FormattingContext::create_independent_formatting_context(LayoutState& state, LayoutMode layout_mode, Box const& child_box)
+NonnullOwnPtr<FormattingContext> FormattingContext::create_independent_formatting_context(LayoutState& state, LayoutMode layout_mode, Box const& child_box, FormattingContext* parent)
 {
-    if (auto context = create_independent_formatting_context_if_needed(state, layout_mode, child_box))
+    if (auto context = create_independent_formatting_context_if_needed(state, layout_mode, child_box, parent))
         return context.release_nonnull();
 
     if (auto child_block_container = as_if<BlockContainer>(child_box))
@@ -509,7 +557,7 @@ OwnPtr<FormattingContext> FormattingContext::layout_inside(Box const& child_box,
     if (!child_box.can_have_children())
         return {};
 
-    auto independent_formatting_context = create_independent_formatting_context_if_needed(m_state, layout_mode, child_box);
+    auto independent_formatting_context = create_independent_formatting_context_if_needed(m_state, layout_mode, child_box, this);
     if (independent_formatting_context)
         independent_formatting_context->run(layout_input);
     else
@@ -691,17 +739,9 @@ CSSPixels FormattingContext::compute_auto_height_for_block_formatting_context_ro
 
 CSSPixels FormattingContext::measure_automatic_content_height(Box const& box, AvailableSpace const& inner_available_space, ContainingBlockConstraints const& containing_block_constraints)
 {
-    LayoutState throwaway_state(box);
-    // Populate ancestor state: the throwaway formatting context may encounter abspos elements whose
-    // containing block is an ancestor above `box`, even if it is not in `box`'s containing block chain.
-    for (auto* ancestor = box.parent(); ancestor; ancestor = ancestor->parent()) {
-        auto* ancestor_box = as_if<Box>(*ancestor);
-        if (!ancestor_box || !m_state.try_get(*ancestor_box))
-            continue;
-        throwaway_state.populate_node_from(m_state, *ancestor_box);
-    }
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
     throwaway_state.create(box, containing_block_constraints.percentage_basis_width, containing_block_constraints.percentage_basis_height);
-    auto measuring_context = create_independent_formatting_context_if_needed(throwaway_state, m_layout_mode, box);
+    auto measuring_context = create_independent_formatting_context_if_needed(throwaway_state, m_layout_mode, box, this);
     measuring_context->run(LayoutInput { inner_available_space, containing_block_constraints });
     return measuring_context->automatic_content_height();
 }
@@ -783,8 +823,7 @@ CSSPixels FormattingContext::compute_table_box_width_inside_table_wrapper(
     });
     VERIFY(table_box.has_value());
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
 
     // The table wrapper is invisible to percentage resolution, so the table box gets the
     // wrapper's constraints unchanged. Callers measuring a table wrapper for grid alignment
@@ -829,11 +868,10 @@ CSSPixels FormattingContext::compute_table_box_height_inside_table_wrapper(Box c
     // table-wrapper can't have borders or paddings but it might have margin taken from table-root.
     auto available_height = height_of_containing_block - margin_top - margin_bottom;
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
     throwaway_state.create(box, table_wrapper_constraints.percentage_basis_width, table_wrapper_constraints.percentage_basis_height);
 
-    auto context = create_independent_formatting_context_if_needed(throwaway_state, LayoutMode::IntrinsicSizing, box);
+    auto context = create_independent_formatting_context_if_needed(throwaway_state, LayoutMode::IntrinsicSizing, box, this);
     VERIFY(context);
     context->run(LayoutInput { m_state.get(box).available_inner_space_or_constraints_from(available_space), table_wrapper_constraints });
 
@@ -939,7 +977,7 @@ CSSPixels FormattingContext::tentative_width_for_replaced_element(Box const& box
 
     // If 'height' and 'width' both have computed values of 'auto' and the element also has an intrinsic width,
     // then that intrinsic width is the used value of 'width'.
-    auto intrinsic = box.auto_content_box_size();
+    auto intrinsic = intrinsic_size_for_replaced_sizing(box);
     if (computed_height.is_auto() && computed_width.is_auto() && intrinsic.has_width())
         return intrinsic.width.value();
 
@@ -1043,7 +1081,7 @@ CSSPixels FormattingContext::compute_width_for_replaced_element(Box const& box, 
 // https://www.w3.org/TR/CSS22/visudet.html#inline-replaced-height
 CSSPixels FormattingContext::tentative_height_for_replaced_element(Box const& box, CSS::Size const& computed_height, AvailableSpace const& available_space, ContainingBlockConstraints const& containing_block_constraints) const
 {
-    auto intrinsic = box.auto_content_box_size();
+    auto intrinsic = intrinsic_size_for_replaced_sizing(box);
     // If 'height' and 'width' both have computed values of 'auto' and the element also has
     // an intrinsic height, then that intrinsic height is the used value of 'height'.
     if (should_treat_width_as_auto(box, available_space) && should_treat_height_as_auto(box, available_space, containing_block_constraints) && intrinsic.has_height())
@@ -1089,7 +1127,7 @@ CSSPixels FormattingContext::compute_height_for_replaced_element(Box const& box,
     if ((computed_width.is_auto() && computed_height.is_auto() && box.has_preferred_aspect_ratio())) {
         // NOTE: This is a special case where calling tentative_width_for_replaced_element() would call us right back,
         //       and we'd end up in an infinite loop. So we need to handle this case separately.
-        if (auto intrinsic = box.auto_content_box_size(); intrinsic.has_width() || !intrinsic.has_height()) {
+        if (auto intrinsic = intrinsic_size_for_replaced_sizing(box); intrinsic.has_width() || !intrinsic.has_height()) {
             CSSPixels w = tentative_width_for_replaced_element(box, computed_width, available_space, containing_block_constraints);
             CSSPixels h = used_height;
             used_height = solve_replaced_size_constraint(w, h, box, available_space, containing_block_constraints).height();
@@ -1713,45 +1751,32 @@ static Optional<CSSPixelRect> compute_inline_containing_block_rect(InlineNode co
             return CSSPixelRect { { inline_start, block_start }, { inline_size, block_size } };
         return CSSPixelRect { { block_start, inline_start }, { block_size, inline_size } };
     };
-    auto add_atomic_inline_fragment_rect = [&](Box const& box_child, LayoutState::UsedValues const& child_used_values) {
-        if (!child_used_values.containing_line_box_fragment.has_value())
+    // The fragment belongs to the line boxes of the box we're currently walking, so `offset`
+    // (that box's running offset from abspos_containing_block) is the fragment's coordinate
+    // space origin; no walk up the containing block chain is needed.
+    auto add_atomic_inline_fragment_rect = [&](LineBoxFragment const& fragment, CSSPixelPoint offset) {
+        auto const* child_used_values = state.try_get(fragment.layout_node());
+        if (!child_used_values)
             return;
 
-        auto const* containing_block = box_child.containing_block();
-        auto const* containing_block_used_values = containing_block ? state.try_get(*containing_block) : nullptr;
-        auto const* abspos_containing_block_used_values = state.try_get(abspos_containing_block);
-        if (!containing_block_used_values || !abspos_containing_block_used_values)
-            return;
-
-        auto const& containing_line_box_fragment = child_used_values.containing_line_box_fragment.value();
-        if (containing_line_box_fragment.line_box_index >= containing_block_used_values->line_boxes.size())
-            return;
-
-        auto const& line_box = containing_block_used_values->line_boxes[containing_line_box_fragment.line_box_index];
-        if (containing_line_box_fragment.fragment_index >= line_box.fragments().size())
-            return;
-
-        auto const& fragment = line_box.fragments()[containing_line_box_fragment.fragment_index];
-        auto const containing_block_offset = state.cumulative_offset(*containing_block_used_values)
-            - state.cumulative_offset(*abspos_containing_block_used_values);
         auto const writing_mode = fragment.writing_mode();
         auto const is_horizontal = writing_mode == CSS::WritingMode::HorizontalTb;
-        auto const inline_axis_border_box_start = fragment.inline_offset() - (is_horizontal ? child_used_values.border_box_left() : child_used_values.border_box_top());
+        auto const inline_axis_border_box_start = fragment.inline_offset() - (is_horizontal ? child_used_values->border_box_left() : child_used_values->border_box_top());
         auto const inline_axis_border_box_extent = is_horizontal
-            ? child_used_values.border_box_width()
-            : child_used_values.border_box_height();
+            ? child_used_values->border_box_width()
+            : child_used_values->border_box_height();
         auto const block_axis_line_height = inline_node.computed_values().line_height();
         auto const block_axis_start = [&] {
-            if (box_child.computed_values().block_axis_is_reverse())
-                return fragment.block_offset() + child_used_values.border_box_right() - block_axis_line_height;
-            return fragment.block_offset() - (is_horizontal ? child_used_values.border_box_top() : child_used_values.border_box_left());
+            if (fragment.layout_node().computed_values().block_axis_is_reverse())
+                return fragment.block_offset() + child_used_values->border_box_right() - block_axis_line_height;
+            return fragment.block_offset() - (is_horizontal ? child_used_values->border_box_top() : child_used_values->border_box_left());
         }();
         add_fragment_rect(make_physical_rect(writing_mode,
             inline_axis_border_box_start,
             block_axis_start,
             inline_axis_border_box_extent,
             block_axis_line_height)
-                .translated(containing_block_offset));
+                .translated(offset));
     };
 
     // Walk outer_block's subtree in pre-order, threading the running offset from
@@ -1764,11 +1789,14 @@ static Optional<CSSPixelRect> compute_inline_containing_block_rect(InlineNode co
         if (used_values && !used_values->line_boxes.is_empty()) {
             for (auto const& line_box : used_values->line_boxes) {
                 for (auto const& fragment : line_box.fragments()) {
-                    if (fragment.is_atomic_inline())
+                    auto const* dom = fragment.layout_node().dom_node();
+                    if (!dom || !inline_dom_node->is_inclusive_ancestor_of(*dom))
                         continue;
-                    if (auto const* dom = fragment.layout_node().dom_node(); dom && inline_dom_node->is_inclusive_ancestor_of(*dom)) {
-                        add_fragment_rect({ fragment.offset() + offset, fragment.size() });
+                    if (fragment.is_atomic_inline()) {
+                        add_atomic_inline_fragment_rect(fragment, offset);
+                        continue;
                     }
+                    add_fragment_rect({ fragment.offset() + offset, fragment.size() });
                 }
             }
         }
@@ -1783,11 +1811,10 @@ static Optional<CSSPixelRect> compute_inline_containing_block_rect(InlineNode co
                 auto const* dom = box_child->dom_node();
                 if (!dom || !inline_dom_node->is_inclusive_ancestor_of(*dom))
                     continue;
-                if (box_child->is_atomic_inline()) {
-                    if (child_used_values)
-                        add_atomic_inline_fragment_rect(*box_child, *child_used_values);
+                // Atomic inlines contribute their fragment rect via their containing block's
+                // line boxes above; don't descend into their independent subtree.
+                if (box_child->is_atomic_inline())
                     continue;
-                }
                 // child_offset addresses the box's content area; the border-box origin sits
                 // (border-left + padding-left, border-top + padding-top) before that.
                 if (child_used_values) {
@@ -1826,17 +1853,25 @@ static Optional<CSSPixelRect> compute_inline_containing_block_rect(InlineNode co
     return bounding_rect;
 }
 
+struct AbsposAxisModes {
+    AbsposAxisMode horizontal;
+    AbsposAxisMode vertical;
+};
+
+// Per-axis mode: auto+auto insets -> static position, otherwise -> inset from rect.
+static AbsposAxisModes abspos_axis_modes_from_computed_insets(CSS::ComputedValues const& computed_values)
+{
+    auto const& inset = computed_values.inset();
+    return {
+        .horizontal = inset.left().is_auto() && inset.right().is_auto() ? AbsposAxisMode::StaticPosition : AbsposAxisMode::InsetFromRect,
+        .vertical = inset.top().is_auto() && inset.bottom().is_auto() ? AbsposAxisMode::StaticPosition : AbsposAxisMode::InsetFromRect,
+    };
+}
+
 AbsposContainingBlockInfo FormattingContext::resolve_abspos_containing_block_info(Box const& box)
 {
     auto const& computed_values = box.computed_values();
-
-    // Per-axis mode: auto+auto insets -> static position, otherwise -> inset from rect
-    auto horizontal_axis_mode = (computed_values.inset().left().is_auto() && computed_values.inset().right().is_auto())
-        ? AbsposAxisMode::StaticPosition
-        : AbsposAxisMode::InsetFromRect;
-    auto vertical_axis_mode = (computed_values.inset().top().is_auto() && computed_values.inset().bottom().is_auto())
-        ? AbsposAxisMode::StaticPosition
-        : AbsposAxisMode::InsetFromRect;
+    auto [horizontal_axis_mode, vertical_axis_mode] = abspos_axis_modes_from_computed_insets(computed_values);
 
     // Check if there's an inline element that should be the real containing block.
     auto inline_containing_block = box.inline_containing_block_if_applicable();
@@ -1868,6 +1903,42 @@ static bool calculation_tree_contains_anchor(CSS::CalculationNode const& root)
             return true;
     }
     return false;
+}
+
+static bool style_value_contains_anchor(CSS::StyleValue const& value)
+{
+    if (value.is_anchor())
+        return true;
+    if (value.is_calculated())
+        return calculation_tree_contains_anchor(value.as_calculated().calculation());
+    return false;
+}
+
+// NB: Generated boxes for pseudo-elements are anonymous, so their computed properties live in
+//     the generator element under the relevant pseudo-element rather than on a DOM node of
+//     their own.
+static Optional<DOM::AbstractElement> abstract_element_for_box(Box const& box)
+{
+    if (box.is_generated_for_pseudo_element())
+        return DOM::AbstractElement { *box.pseudo_element_generator(), box.generated_for_pseudo_element() };
+    if (auto const* element = as_if<DOM::Element>(box.dom_node()))
+        return DOM::AbstractElement { *element };
+    return {};
+}
+
+bool FormattingContext::box_inset_properties_contain_anchor_functions(Box const& box)
+{
+    auto abstract_element = abstract_element_for_box(box);
+    if (!abstract_element.has_value())
+        return false;
+
+    auto const* computed = abstract_element->computed_properties();
+    if (!computed)
+        return false;
+    return style_value_contains_anchor(computed->property(CSS::PropertyID::Top))
+        || style_value_contains_anchor(computed->property(CSS::PropertyID::Right))
+        || style_value_contains_anchor(computed->property(CSS::PropertyID::Bottom))
+        || style_value_contains_anchor(computed->property(CSS::PropertyID::Left));
 }
 
 static Box const* nearest_scroll_container_ancestor(Box const& box)
@@ -1941,34 +2012,17 @@ void FormattingContext::resolve_anchor_insets(Box& box) const
     // previous layout.
     box.set_default_scroll_shift({}, false, false);
 
-    // NB: Generated boxes for pseudo-elements are anonymous, so their anchor insets live in the generator element's
-    //     computed properties for the relevant pseudo-element rather than on a DOM node of their own.
-    DOM::Element const* element = nullptr;
-    Optional<CSS::PseudoElement> pseudo_element;
-    if (box.is_generated_for_pseudo_element()) {
-        element = box.pseudo_element_generator();
-        pseudo_element = box.generated_for_pseudo_element();
-    } else {
-        element = as_if<DOM::Element>(box.dom_node());
-    }
-    if (!element)
+    auto abstract_element = abstract_element_for_box(box);
+    if (!abstract_element.has_value())
         return;
 
-    auto computed = element->computed_properties(pseudo_element);
+    auto const* computed = abstract_element->computed_properties();
     if (!computed)
         return;
     auto const& top = computed->property(CSS::PropertyID::Top);
     auto const& right = computed->property(CSS::PropertyID::Right);
     auto const& bottom = computed->property(CSS::PropertyID::Bottom);
     auto const& left = computed->property(CSS::PropertyID::Left);
-
-    auto style_value_contains_anchor = [](CSS::StyleValue const& value) {
-        if (value.is_anchor())
-            return true;
-        if (value.is_calculated())
-            return calculation_tree_contains_anchor(value.as_calculated().calculation());
-        return false;
-    };
 
     bool top_contains_anchor = style_value_contains_anchor(top);
     bool right_contains_anchor = style_value_contains_anchor(right);
@@ -1985,24 +2039,58 @@ void FormattingContext::resolve_anchor_insets(Box& box) const
     auto const& containing_block_state = m_state.get(*containing_block);
 
     // https://drafts.csswg.org/css-anchor-position-1/#acceptable-anchor-element
-    // FIXME: An element possible anchor is an acceptable anchor element for an absolutely positioned element positioned
-    //        el if all of the following are true:
-    //        - possible anchor is laid out strictly before positioned el [...]
-    auto target_anchor_box = [&](Utf16FlyString const& anchor_name) -> Box* {
-        auto anchor_element = element->document().element_by_anchor_name(anchor_name, *element);
-        if (!anchor_element)
-            return nullptr;
-
+    // An element possible anchor is an acceptable anchor element for an absolutely positioned element positioned el
+    // if all of the following are true:
+    //   - possible anchor is either an element or a fully styleable pseudo-elements.
+    //   - possible anchor is in scope for positioned el, per the effects of anchor-scope on possible anchor or its
+    //     ancestors.
+    //   - possible anchor is laid out strictly before positioned el, aka one of the following is true:
+    //     - possible anchor and positioned el have the same original containing block and either
+    //       - possible anchor is in a lower top layer than positioned el, or
+    //       - they both exist in the same top layer, but possible anchor is either not absolutely positioned or
+    //         occurs earlier in the flat tree order than positioned el
+    //     - The element generating possible anchor’s containing block (if one exists) is an acceptable anchor
+    //       element for positioned el
+    //   - If possible anchor is in the skipped contents of another element, then positioned el is in the skipped
+    //     contents of that same element.
+    // NB: Applied recursively, the "laid out strictly before" conditions require the anchor's containing block
+    //     chain to pass through positioned el's containing block. We implement that scoping, and approximate the
+    //     ordering conditions by only accepting anchors that already have layout results.
+    // FIXME: Implement the top layer conditions, the flat tree ordering between absolutely positioned boxes,
+    //        anchor-scope, and the skipped contents condition.
+    Function<bool(DOM::Element&)> is_acceptable_anchor_element = [&](DOM::Element& candidate) {
         // NB: We use unsafe_layout_node() because we are in the middle of layout.
-        auto* anchor_box = as_if<Box>(anchor_element->unsafe_layout_node());
-        if (!anchor_box)
-            return nullptr;
+        auto const* anchor_box = as_if<Box>(candidate.unsafe_layout_node());
+        if (!anchor_box || anchor_box == &box)
+            return false;
 
         // The anchor element may not have been laid out (it must be laid out strictly before
         // the positioned element to be an acceptable anchor).
         if (!m_state.try_get(*anchor_box))
+            return false;
+
+        for (auto const* ancestor = anchor_box->containing_block(); ancestor; ancestor = ancestor->containing_block()) {
+            if (ancestor == containing_block)
+                return true;
+        }
+        return false;
+    };
+
+    // https://drafts.csswg.org/css-anchor-position-1/#target
+    // Otherwise, anchor spec is a <dashed-ident>. If an ancestor of query el satisfies the following conditions,
+    // return the nearest such element to query el. Otherwise, return the last element el in tree order that
+    // satisfies the conditions.
+    //   - el is an anchor element with an anchor name of anchor spec.
+    //   - el’s anchor name loosely matches anchor spec.
+    //   - el is an acceptable anchor element for query el.
+    // If no element satisfies these conditions, return nothing.
+    // FIXME: Prefer the nearest ancestor of query el that satisfies the conditions over the last element in tree
+    //        order.
+    auto target_anchor_box = [&](Utf16FlyString const& anchor_name) -> Box* {
+        auto anchor_element = abstract_element->element().document().element_by_anchor_name(anchor_name, abstract_element->element(), is_acceptable_anchor_element);
+        if (!anchor_element)
             return nullptr;
-        return anchor_box;
+        return as_if<Box>(anchor_element->unsafe_layout_node());
     };
 
     // https://drafts.csswg.org/css-anchor-position-1/#determining
@@ -2021,12 +2109,20 @@ void FormattingContext::resolve_anchor_insets(Box& box) const
             return {};
 
         auto const& anchor_state = m_state.get(*anchor_box);
-        auto anchor_border_box_origin = m_state.cumulative_offset(anchor_state)
-            - CSSPixelPoint { anchor_state.border_box_left(), anchor_state.border_box_top() };
-        auto containing_block_padding_box_origin = m_state.cumulative_offset(containing_block_state)
-            - CSSPixelPoint { containing_block_state.padding_left, containing_block_state.padding_top };
+        // Accumulate offsets from the anchor only up to the containing block: acceptability guarantees the
+        // containing block is on the anchor's containing block chain, and boxes above it must not be read
+        // because they may not be placed yet while this formatting context is still laying out.
+        CSSPixelPoint anchor_offset_from_containing_block;
+        for (auto const* node = anchor_box; node != containing_block; node = node->containing_block()) {
+            VERIFY(node);
+            anchor_offset_from_containing_block += m_state.get(*node).content_offset();
+        }
+        // The anchor rect is expressed relative to the containing block's padding box.
+        auto anchor_border_box_origin = anchor_offset_from_containing_block
+            - CSSPixelPoint { anchor_state.border_box_left(), anchor_state.border_box_top() }
+            + CSSPixelPoint { containing_block_state.padding_left, containing_block_state.padding_top };
         return CSSPixelRect {
-            anchor_border_box_origin - containing_block_padding_box_origin,
+            anchor_border_box_origin,
             { anchor_state.border_box_width(), anchor_state.border_box_height() },
         };
     };
@@ -2219,6 +2315,8 @@ void FormattingContext::layout_absolutely_positioned_children(Box const& box)
 {
     if (m_layout_mode != LayoutMode::Normal)
         return;
+    if (m_state.is_for_measurement())
+        return;
     // Laying out one child can register further children onto this box (a fixed position
     // box inside an absolutely positioned one shares its viewport containing block), so
     // take one at a time instead of iterating a snapshot.
@@ -2230,8 +2328,11 @@ void FormattingContext::layout_absolutely_positioned_children(Box const& box)
         if (!m_state.try_get(child_box))
             m_state.create(child_box, {}, {});
         resolve_anchor_insets(child_box);
-        auto static_position_rect = resolve_static_position_relative_to_containing_block(child_box, child->static_position_rect);
-        layout_absolutely_positioned_element(child_box, static_position_rect, resolve_abspos_containing_block_info(child_box));
+        AbsposLayoutInputs inputs {
+            .static_position_rect = resolve_static_position_relative_to_containing_block(child_box, child->static_position_rect),
+            .containing_block_info = resolve_abspos_containing_block_info(child_box),
+        };
+        layout_absolutely_positioned_element(child_box, inputs);
     }
 }
 
@@ -2259,21 +2360,78 @@ StaticPositionRect FormattingContext::resolve_static_position_relative_to_contai
     return static_position_rect;
 }
 
-void FormattingContext::layout_absolutely_positioned_element(Box& box, StaticPositionRect const& static_position_rect, AbsposContainingBlockInfo const& containing_block_info)
+// Hosts replays of the absolutely positioned element layout algorithm outside any ancestor
+// formatting context run; the algorithm is defined on the FormattingContext base and consumes
+// nothing from the concrete context hosting it.
+class AbsposLayoutReplayContext final : public FormattingContext {
+public:
+    AbsposLayoutReplayContext(LayoutState& state, Box const& containing_block)
+        : FormattingContext(Type::AbsposReplay, LayoutMode::Normal, state, containing_block)
+    {
+    }
+
+    virtual CSSPixels automatic_content_width() const override { VERIFY_NOT_REACHED(); }
+    virtual CSSPixels automatic_content_height() const override { VERIFY_NOT_REACHED(); }
+    virtual void run(LayoutInput const&) override { VERIFY_NOT_REACHED(); }
+};
+
+bool FormattingContext::can_replay_saved_abspos_layout_inputs_after_style_change(Box const& box)
+{
+    if (!box.containing_block())
+        return false;
+
+    auto const& inputs = *box.saved_abspos_layout_inputs();
+    if (inputs.containing_block_info.derives_from_own_computed_values)
+        return false;
+
+    auto axis_modes = abspos_axis_modes_from_computed_insets(box.computed_values());
+    bool uses_static_position = axis_modes.horizontal == AbsposAxisMode::StaticPosition
+        || axis_modes.vertical == AbsposAxisMode::StaticPosition;
+    if (uses_static_position && inputs.static_position_rect.alignment_derives_from_own_computed_values)
+        return false;
+
+    return true;
+}
+
+void FormattingContext::layout_absolutely_positioned_element_from_saved_inputs(LayoutState& state, Box& box)
+{
+    auto* containing_block = box.containing_block();
+    VERIFY(containing_block);
+    VERIFY(box.saved_abspos_layout_inputs());
+    auto inputs = *box.saved_abspos_layout_inputs();
+
+    AbsposLayoutReplayContext context(state, *containing_block);
+
+    // The axis modes are the only replay-relevant input derived from the box's own computed
+    // values, which a style change on the box itself may have altered since capture, so
+    // recompute them from the live insets. Inputs that record deriving from the box's own
+    // computed values pin their axis modes structurally and never replay after such a change.
+    if (!inputs.containing_block_info.derives_from_own_computed_values) {
+        auto axis_modes = abspos_axis_modes_from_computed_insets(box.computed_values());
+        inputs.containing_block_info.horizontal_axis_mode = axis_modes.horizontal;
+        inputs.containing_block_info.vertical_axis_mode = axis_modes.vertical;
+    }
+
+    // Mirror how the ancestor formatting context prepares an absolutely positioned child
+    // during a full pass: create its used values first.
+    state.create(box, {}, {});
+
+    // Runs the full pipeline: sizing, inside layout, and the box's own absolutely positioned
+    // children via parent_context_did_dimension_child_root_box().
+    context.layout_absolutely_positioned_element(box, inputs);
+}
+
+void FormattingContext::layout_absolutely_positioned_element(Box& box, AbsposLayoutInputs const& inputs)
 {
     // SVG elements cannot be absolutely positioned.
     VERIFY(!box.is_svg_box());
 
+    auto const& static_position_rect = inputs.static_position_rect;
+    auto const& containing_block_info = inputs.containing_block_info;
+
     auto& box_state = m_state.get_mutable(box);
 
     auto const available_space = AvailableSpace(AvailableSize::make_definite(clamp_to_max_dimension_value(containing_block_info.rect.width())), AvailableSize::make_definite(clamp_to_max_dimension_value(containing_block_info.rect.height())));
-
-    auto& containing_block_state = m_state.get_mutable(*box.containing_block());
-
-    // The size of the containing block of an abspos box is always definite from the perspective of the abspos box.
-    // Since abspos boxes are laid out last, we can mark the containing block as having definite sizes at this point.
-    containing_block_state.set_has_definite_width(true);
-    containing_block_state.set_has_definite_height(true);
 
     auto const& computed_values = box.computed_values();
 
@@ -2400,6 +2558,11 @@ void FormattingContext::layout_absolutely_positioned_element(Box& box, StaticPos
     used_offset.translate_by(box_state.margin_box_left(), box_state.margin_box_top());
 
     place_child(box, used_offset);
+
+    // The inputs reach the box itself only through LayoutState::commit(), so recording them
+    // into a throwaway measurement state would just be discarded work.
+    if (m_layout_mode == LayoutMode::Normal && !m_state.is_for_measurement())
+        box_state.set_abspos_layout_inputs(inputs);
 
     if (independent_formatting_context)
         independent_formatting_context->parent_context_did_dimension_child_root_box();
@@ -2594,6 +2757,16 @@ CSSPixels FormattingContext::calculate_fit_content_height(Layout::Box const& box
     return calculate_max_content_height(box, available_space.width.to_px_or_zero(), containing_block_constraints);
 }
 
+static IntrinsicSizeCacheKey intrinsic_size_cache_key(ContainingBlockConstraints const& containing_block_constraints)
+{
+    return {
+        .measured_at_width = {},
+        .percentage_basis_width = containing_block_constraints.percentage_basis_width,
+        .percentage_basis_height = containing_block_constraints.percentage_basis_height,
+        .quirks_mode_percentage_basis_height = containing_block_constraints.quirks_mode_percentage_basis_height,
+    };
+}
+
 CSSPixels FormattingContext::calculate_min_content_width(Layout::Box const& box, ContainingBlockConstraints const& containing_block_constraints) const
 {
     if (box.is_replaced_box()) {
@@ -2618,18 +2791,18 @@ CSSPixels FormattingContext::calculate_min_content_width(Layout::Box const& box,
     if (!box.has_children())
         return 0;
 
+    auto cache_key = intrinsic_size_cache_key(containing_block_constraints);
     auto& cache = box.cached_intrinsic_sizes().min_content_width;
-    if (cache.has_value())
-        return cache.value();
+    if (auto cached_value = cache.get(cache_key); cached_value.has_value())
+        return cached_value.value();
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
 
     auto& box_state = throwaway_state.create(box, containing_block_constraints.percentage_basis_width, containing_block_constraints.percentage_basis_height);
     box_state.width_constraint = SizeConstraint::MinContent;
     box_state.set_indefinite_content_width();
 
-    auto context = const_cast<FormattingContext*>(this)->create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box);
+    auto context = create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box, const_cast<FormattingContext*>(this));
 
     auto available_width = AvailableSize::make_min_content();
     auto available_height = box_state.has_definite_height()
@@ -2640,7 +2813,7 @@ CSSPixels FormattingContext::calculate_min_content_width(Layout::Box const& box,
     context->run(LayoutInput { available_space, containing_block_constraints });
 
     auto min_content_width = clamp_to_max_dimension_value(context->automatic_content_width());
-    cache.emplace(min_content_width);
+    cache.set(cache_key, min_content_width);
     return min_content_width;
 }
 
@@ -2686,9 +2859,9 @@ CSSPixels FormattingContext::calculate_max_content_width(Layout::Box const& box,
         // size to max-content sizing. Do not use this for min-content sizing: CSS Sizing's "Compressible Replaced
         // Elements" section considers non-button-like <input> controls replaced for the percentage-sized replaced
         // element rule, so their cyclic-percentage min-content contribution can still compress toward zero.
-        if (auto appearance_none_text_input_auto_size = appearance_none_text_input_auto_content_box_size(box);
-            appearance_none_text_input_auto_size.has_value()) {
-            auto_size = appearance_none_text_input_auto_size.value();
+        if (auto default_preferred_size = default_preferred_size_for_appearance_none_text_input(box);
+            default_preferred_size.has_value()) {
+            auto_size = default_preferred_size.value();
         }
     }
     if (auto_size.has_width())
@@ -2707,26 +2880,18 @@ CSSPixels FormattingContext::calculate_max_content_width(Layout::Box const& box,
     if (!box.has_children())
         return 0;
 
+    auto cache_key = intrinsic_size_cache_key(containing_block_constraints);
     auto& cache = box.cached_intrinsic_sizes().max_content_width;
-    if (cache.has_value())
-        return cache.value();
+    if (auto cached_value = cache.get(cache_key); cached_value.has_value())
+        return cached_value.value();
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
-
-    auto const& actual_box_state = m_state.get(box);
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
 
     auto& box_state = throwaway_state.create(box, containing_block_constraints.percentage_basis_width, containing_block_constraints.percentage_basis_height);
     box_state.width_constraint = SizeConstraint::MaxContent;
     box_state.set_indefinite_content_width();
 
-    box_state.border_left = actual_box_state.border_left;
-    box_state.padding_left = actual_box_state.padding_left;
-
-    box_state.border_right = actual_box_state.border_right;
-    box_state.padding_right = actual_box_state.padding_right;
-
-    auto context = const_cast<FormattingContext*>(this)->create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box);
+    auto context = create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box, const_cast<FormattingContext*>(this));
 
     auto available_width = AvailableSize::make_max_content();
     auto available_height = box_state.has_definite_height()
@@ -2737,7 +2902,7 @@ CSSPixels FormattingContext::calculate_max_content_width(Layout::Box const& box,
     context->run(LayoutInput { available_space, containing_block_constraints });
 
     auto max_content_width = clamp_to_max_dimension_value(context->automatic_content_width());
-    cache.emplace(max_content_width);
+    cache.set(cache_key, max_content_width);
     return max_content_width;
 }
 
@@ -2758,25 +2923,26 @@ CSSPixels FormattingContext::calculate_min_content_height(Layout::Box const& box
     if (!box.has_children())
         return 0;
 
-    auto& cache = box.cached_intrinsic_sizes().min_content_height.ensure(width);
-    if (cache.has_value())
-        return cache.value();
+    auto cache_key = intrinsic_size_cache_key(containing_block_constraints);
+    cache_key.measured_at_width = width;
+    auto& cache = box.cached_intrinsic_sizes().min_content_height;
+    if (auto cached_value = cache.get(cache_key); cached_value.has_value())
+        return cached_value.value();
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
 
     auto& box_state = throwaway_state.create(box, containing_block_constraints.percentage_basis_width, containing_block_constraints.percentage_basis_height);
     box_state.height_constraint = SizeConstraint::MinContent;
     box_state.set_indefinite_content_height();
     box_state.set_content_width(width);
 
-    auto context = const_cast<FormattingContext*>(this)->create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box);
+    auto context = create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box, const_cast<FormattingContext*>(this));
 
     auto available_space = AvailableSpace(AvailableSize::make_definite(width), AvailableSize::make_min_content());
     context->run(LayoutInput { available_space, containing_block_constraints });
 
     auto min_content_height = clamp_to_max_dimension_value(context->automatic_content_height());
-    cache.emplace(min_content_height);
+    cache.set(cache_key, min_content_height);
     return min_content_height;
 }
 
@@ -2794,25 +2960,26 @@ CSSPixels FormattingContext::calculate_max_content_height(Layout::Box const& box
     if (!box.has_children())
         return 0;
 
-    auto& cache_slot = box.cached_intrinsic_sizes().max_content_height.ensure(width);
-    if (cache_slot.has_value())
-        return cache_slot.value();
+    auto cache_key = intrinsic_size_cache_key(containing_block_constraints);
+    cache_key.measured_at_width = width;
+    auto& cache = box.cached_intrinsic_sizes().max_content_height;
+    if (auto cached_value = cache.get(cache_key); cached_value.has_value())
+        return cached_value.value();
 
-    LayoutState throwaway_state(box);
-    throwaway_state.populate_node_from(m_state, *box.containing_block());
+    LayoutState throwaway_state(box, LayoutState::Purpose::Measurement);
 
     auto& box_state = throwaway_state.create(box, containing_block_constraints.percentage_basis_width, containing_block_constraints.percentage_basis_height);
     box_state.height_constraint = SizeConstraint::MaxContent;
     box_state.set_indefinite_content_height();
     box_state.set_content_width(width);
 
-    auto context = const_cast<FormattingContext*>(this)->create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box);
+    auto context = create_independent_formatting_context(throwaway_state, LayoutMode::IntrinsicSizing, box, const_cast<FormattingContext*>(this));
 
     auto available_space = AvailableSpace(AvailableSize::make_definite(width), AvailableSize::make_max_content());
     context->run(LayoutInput { available_space, containing_block_constraints });
 
     auto max_content_height = clamp_to_max_dimension_value(context->automatic_content_height());
-    cache_slot.emplace(max_content_height);
+    cache.set(cache_key, max_content_height);
     return max_content_height;
 }
 

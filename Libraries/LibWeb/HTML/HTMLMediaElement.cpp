@@ -48,6 +48,7 @@
 #include <LibWeb/HTML/VideoTrack.h>
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaSourceExtensions/MediaSource.h>
@@ -64,7 +65,7 @@ struct HTMLMediaElement::RemoteFetchData {
     URL::URL url_record;
     RefPtr<Media::IncrementallyPopulatedStream> stream;
     GC::Weak<Fetch::Infrastructure::FetchController> fetch_controller;
-    Function<void(String)> failure_callback;
+    Function<void(Utf16String)> failure_callback;
     bool accepts_byte_ranges { false };
     u64 offset { 0 };
 
@@ -86,6 +87,11 @@ HTMLMediaElement::HTMLMediaElement(DOM::Document& document, DOM::QualifiedName q
 }
 
 HTMLMediaElement::~HTMLMediaElement() = default;
+
+bool HTMLMediaElement::is_fetching() const
+{
+    return m_remote_fetch_data && m_remote_fetch_data->fetch_controller;
+}
 
 void HTMLMediaElement::initialize(JS::Realm& realm)
 {
@@ -202,7 +208,7 @@ void HTMLMediaElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
             return;
         load_element().release_value_but_fixme_should_propagate_errors();
     } else if (name == HTML::AttributeNames::crossorigin) {
-        m_crossorigin = cors_setting_attribute_from_keyword(value);
+        m_crossorigin = cors_setting_attribute_from_keyword(value.map([](auto const& value) { return value.utf16_view(); }));
     } else if (name == HTML::AttributeNames::controls) {
         if (value.has_value() || is_scripting_disabled())
             create_controls();
@@ -274,8 +280,35 @@ void HTMLMediaElement::adopted_from(DOM::Document& old_document)
 {
     Base::adopted_from(old_document);
 
-    if (m_delaying_the_load_event.has_value())
+    // NB: The became-inactive transition synthesized when moving into a document that is not fully active stops any
+    //     in-flight fetch, and the became-active transition synthesized when moving back into a fully active document
+    //     resumes it. Without the former, the latter would find a fetch controller that is still live and start a
+    //     second fetch on top of it.
+    m_document_observer->retarget_for_adoption(document());
+
+    // https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    // While the delaying-the-load-event flag is true, the element must delay the load event of its document.
+    // NB: The flag delays the load event of the element's current node document, so it follows the element when it is
+    //     adopted into another document.
+    if (m_delaying_the_load_event.has_value()) {
         m_delaying_the_load_event.emplace(document());
+
+        // AD-HOC: If the resource selection algorithm was invoked while the element's node document was not fully
+        //         active, its queued media element tasks are associated with the old document and will never run.
+        //         That would leave this element delaying the load event of the document that adopted it forever.
+        //         Drop those stale tasks and re-invoke the resource selection algorithm so that it can proceed with
+        //         tasks associated with the new document. This matches the major engines, where a pending media load
+        //         continues after adoption and delays the new document's load event until it completes. Once a fetch
+        //         is in flight the pending work lives in the fetch machinery rather than in queued media element
+        //         tasks, and the synthesized activity transitions above take care of stopping and resuming it, so
+        //         only restart resource selection when no fetch has begun.
+        if (!old_document.is_fully_active() && !m_remote_fetch_data) {
+            main_thread_event_loop().task_queue().remove_tasks_matching([&](auto const& task) {
+                return task.source() == media_element_event_task_source();
+            });
+            select_resource();
+        }
+    }
 
     if (m_screen_wake_lock.has_value()) {
         m_screen_wake_lock.clear();
@@ -293,7 +326,7 @@ void HTMLMediaElement::cancel_the_fetching_process()
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#fatal-decode-error
-void HTMLMediaElement::set_decoder_error(String error_message)
+void HTMLMediaElement::set_decoder_error(Utf16String error_message)
 {
     auto& realm = this->realm();
 
@@ -370,14 +403,14 @@ GC::Ref<TimeRanges> HTMLMediaElement::seekable() const
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
-Bindings::CanPlayTypeResult HTMLMediaElement::can_play_type(StringView type) const
+Bindings::CanPlayTypeResult HTMLMediaElement::can_play_type(Utf16View type) const
 {
     // The canPlayType(type) method must:
     // - return the empty string if type is a type that the user agent knows it cannot render or is the type "application/octet-stream"
     // - return "probably" if the user agent is confident that the type represents a media resource that it can render if used in with this audio or video element
     // - return "maybe" otherwise. Implementers are encouraged to return "maybe" unless the type can be confidently established as being supported or not
     // Generally, a user agent should never return "probably" for a type that allows the codecs parameter if that parameter is not present.
-    if (type == "application/octet-stream"sv)
+    if (type == u"application/octet-stream"sv)
         return Bindings::CanPlayTypeResult::Empty;
 
     auto mime_type = MimeSniff::MimeType::parse(type);
@@ -559,7 +592,7 @@ GC::Ref<WebIDL::Promise> HTMLMediaElement::play()
     // 2. If the media element's error attribute is not null and its code is MEDIA_ERR_SRC_NOT_SUPPORTED, then return a promise
     //    rejected with a "NotSupportedError" DOMException.
     if (m_error && m_error->code() == MediaError::Code::SrcNotSupported) {
-        auto exception = WebIDL::NotSupportedError::create(realm, Utf16String::from_utf8(m_error->message()));
+        auto exception = WebIDL::NotSupportedError::create(realm, m_error->message());
         return WebIDL::create_rejected_promise_from_exception(realm, exception);
     }
 
@@ -641,11 +674,13 @@ void HTMLMediaElement::volume_or_muted_attribute_changed()
         pause_element();
 
     update_volume();
+    update_audio_play_state();
 }
 
 void HTMLMediaElement::page_mute_state_changed(Badge<Page>)
 {
     update_volume();
+    update_audio_play_state();
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#effective-media-volume
@@ -677,7 +712,7 @@ void HTMLMediaElement::update_volume()
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#dom-media-addtexttrack
-GC::Ref<TextTrack> HTMLMediaElement::add_text_track(Bindings::TextTrackKind kind, String const& label, String const& language)
+GC::Ref<TextTrack> HTMLMediaElement::add_text_track(Bindings::TextTrackKind kind, Utf16View label, Utf16View language)
 {
     // 1. Create a new TextTrack object.
     auto text_track = TextTrack::create(this->realm());
@@ -686,8 +721,8 @@ GC::Ref<TextTrack> HTMLMediaElement::add_text_track(Bindings::TextTrackKind kind
     //    label to label, its text track language to language, its text track readiness state to the text track loaded
     //    state, its text track mode to the text track hidden mode, and its text track list of cues to an empty list.
     text_track->set_kind(kind);
-    text_track->set_label(Utf16String::from_utf8(label));
-    text_track->set_language(Utf16String::from_utf8(language));
+    text_track->set_label(label);
+    text_track->set_language(language);
     text_track->set_readiness_state(TextTrack::ReadinessState::Loaded);
     text_track->set_mode(Bindings::TextTrackMode::Hidden);
     // FIXME: set text track list of cues to an empty list
@@ -863,7 +898,7 @@ public:
         //           it cannot render, then end the synchronous section, and jump down to the failed with elements step below.
 
         // 7. ⌛ Set the currentSrc attribute to the result of applying the URL serializer to urlRecord.
-        m_media_element->m_current_src = url_record->serialize();
+        m_media_element->m_current_src = utf16_string_from_url_ascii(url_record->serialize());
 
         // 8. End the synchronous section, continuing the remaining steps in parallel.
 
@@ -1093,9 +1128,9 @@ void HTMLMediaElement::select_resource()
             });
 
             // 1. ⌛ If the src attribute's value is the empty string, then end the synchronous section, and jump down to the failed with attribute step below.
-            auto source = self.get_attribute_value(HTML::AttributeNames::src);
+            auto source = self.get_attribute_value_view(HTML::AttributeNames::src).value_or({});
             if (source.is_empty()) {
-                failed_with_attribute("The 'src' attribute is empty"_string);
+                failed_with_attribute("The 'src' attribute is empty"_utf16);
                 return;
             }
 
@@ -1105,7 +1140,7 @@ void HTMLMediaElement::select_resource()
 
             // 3. ⌛ If urlRecord is not failure, then set the currentSrc attribute to the result of applying the URL serializer to urlRecord.
             if (url_record.has_value())
-                self.m_current_src = url_record->serialize();
+                self.m_current_src = utf16_string_from_url_ascii(url_record->serialize());
 
             // 4. End the synchronous section, continuing the remaining steps in parallel.
 
@@ -1155,7 +1190,7 @@ void HTMLMediaElement::select_resource()
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-void HTMLMediaElement::load_url_resource(URL::URL const& url_record, Function<void(String)> failure_callback)
+void HTMLMediaElement::load_url_resource(URL::URL const& url_record, Function<void(Utf16String)> failure_callback)
 {
     // 1. Let mode be remote.
     // 2. If the algorithm was invoked with media provider object, then set mode to local.
@@ -1223,8 +1258,8 @@ void HTMLMediaElement::load_url_resource(URL::URL const& url_record, Function<vo
 // https://html.spec.whatwg.org/multipage/media.html#attr-media-preload
 bool HTMLMediaElement::preload_attribute_is_in_none_state() const
 {
-    auto preload = get_attribute(HTML::AttributeNames::preload);
-    return preload.has_value() && preload->equals_ignoring_ascii_case("none"sv);
+    auto preload = get_attribute_value_view(HTML::AttributeNames::preload);
+    return preload.has_value() && preload->equals_ignoring_ascii_case(u"none"sv);
 }
 
 bool HTMLMediaElement::should_wait_for_an_implementation_defined_event_before_fetching_the_resource() const
@@ -1460,7 +1495,7 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-void HTMLMediaElement::load_local_resource(MediaProviderObject const& media_provider, Function<void(String)> failure_callback)
+void HTMLMediaElement::load_local_resource(MediaProviderObject const& media_provider, Function<void(Utf16String)> failure_callback)
 {
     // 1. Let mode be remote.
     // 2. If the algorithm was invoked with media provider object, then set mode to local.
@@ -1507,7 +1542,7 @@ void HTMLMediaElement::load_local_resource(MediaProviderObject const& media_prov
             // Run the "If the media data cannot be fetched at all, due to network errors, causing the user agent to
             // give up trying to fetch the resource" steps of the resource fetch algorithm's media data processing
             // steps list.
-            failure_callback("MediaSource is not closed"_string);
+            failure_callback("MediaSource is not closed"_utf16);
         }
         // -> Otherwise
         else {
@@ -1557,7 +1592,7 @@ void HTMLMediaElement::load_local_resource(MediaProviderObject const& media_prov
         }
     } else {
         // FIXME: Support File objects.
-        failure_callback("File objects are not supported"_string);
+        failure_callback("File objects are not supported"_utf16);
     }
 
     // The resource described by the current media resource, if any, contains the media data. It is
@@ -1577,12 +1612,12 @@ void HTMLMediaElement::load_local_resource(MediaProviderObject const& media_prov
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#verify-a-media-response
-Optional<String> HTMLMediaElement::verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::Response> response, ByteRange const& byte_range)
+Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::Response> response, ByteRange const& byte_range)
 {
     // 1. If response is a network error, then return false.
     if (response->is_network_error()) {
         VERIFY(response->network_error_message().has_value());
-        return response->network_error_message();
+        return Utf16String::from_utf8(*response->network_error_message());
     }
 
     // 2. If byteRange is "entire resource", then return true.
@@ -1598,12 +1633,12 @@ Optional<String> HTMLMediaElement::verify_response_or_get_failure_reason(GC::Ref
 
     // 5. If internalResponse's status is not 206, then return false.
     if (internal_response->status() != 206)
-        return MUST(String::formatted("Unexpected status code: {}", internal_response->status()));
+        return Utf16String::formatted("Unexpected status code: {}", internal_response->status());
 
     // 6. If the result of extracting content-range values from internalResponse is failure, then return false.
     auto maybe_content_range = internal_response->header_list()->extract_content_range_values();
     if (!maybe_content_range.has<HTTP::HeaderList::ContentRangeValues>())
-        return MUST(String::formatted("Failed to extract values from Content-Range: {}", internal_response->header_list()->get("Content-Range"sv)));
+        return Utf16String::formatted("Failed to extract values from Content-Range: {}", internal_response->header_list()->get("Content-Range"sv));
 
     auto const& content_range = maybe_content_range.get<HTTP::HeaderList::ContentRangeValues>();
     m_remote_fetch_data->offset = content_range.first_byte_pos;
@@ -1658,14 +1693,14 @@ void HTMLMediaElement::set_audio_track_enabled(Badge<AudioTrack>, GC::Ptr<HTML::
 {
     VERIFY(m_playback_manager);
 
-    if (!m_playback_manager->audio_tracks().contains_slow(audio_track->track_in_playback_manager()))
-        return;
+    if (m_playback_manager->audio_tracks().contains_slow(audio_track->track_in_playback_manager())) {
+        if (enabled)
+            m_playback_manager->enable_an_audio_track(audio_track->track_in_playback_manager());
+        else
+            m_playback_manager->disable_an_audio_track(audio_track->track_in_playback_manager());
+    }
 
-    if (enabled)
-        m_playback_manager->enable_an_audio_track(audio_track->track_in_playback_manager());
-    else
-        m_playback_manager->disable_an_audio_track(audio_track->track_in_playback_manager());
-
+    update_audio_play_state();
     update_screen_wake_lock();
 }
 
@@ -1678,6 +1713,10 @@ Painting::VideoFrameResourceId HTMLMediaElement::ensure_video_frame_resource_id(
 
 void HTMLMediaElement::update_compositor_video_frame(NonnullRefPtr<Media::VideoFrame const> frame)
 {
+    // NB: The content generation is recorded into DrawVideoFrame display list commands, letting display list
+    //     damage computation see that the video content changed.
+    ++m_video_frame_content_generation;
+
     auto frame_id = ensure_video_frame_resource_id();
     if (auto navigable = document().navigable(); navigable && navigable->has_compositor_context())
         navigable->compositor_context().update_video_frame(frame_id, move(frame));
@@ -1967,7 +2006,7 @@ void HTMLMediaElement::set_up_playback_manager_for_remote()
             self.cancel_the_fetching_process();
 
             // 2. Abort this subalgorithm, returning to the resource selection algorithm.
-            failure_callback(MUST(String::from_utf8(error.description())));
+            failure_callback(Utf16String::from_utf8(error.description()));
         });
     });
 
@@ -1980,7 +2019,7 @@ void HTMLMediaElement::set_up_playback_manager_for_remote()
                 return;
             if (playback_manager_ptr != self.m_playback_manager.ptr())
                 return;
-            self.set_decoder_error(MUST(String::from_utf8(error.description())));
+            self.set_decoder_error(Utf16String::from_utf8(error.description()));
         });
     });
 
@@ -2044,7 +2083,7 @@ void HTMLMediaElement::set_up_playback_manager_for_local()
     // -> If the media data is corrupted
     m_playback_manager->on_error = GC::weak_callback(*this, [](auto& self, Media::DecoderError&& error) {
         self.queue_a_media_element_task([error = move(error)](HTMLMediaElement& self) {
-            self.set_decoder_error(MUST(String::from_utf8(error.description())));
+            self.set_decoder_error(Utf16String::from_utf8(error.description()));
         });
     });
 
@@ -2103,7 +2142,7 @@ void HTMLMediaElement::process_media_data(FetchingStatus fetching_status)
             cancel_the_fetching_process();
 
             // 2. Set the error attribute to the result of creating a MediaError with MEDIA_ERR_NETWORK.
-            m_error = realm.create<MediaError>(realm, MediaError::Code::Network, "Connection interrupted"_string);
+            m_error = realm.create<MediaError>(realm, MediaError::Code::Network, "Connection interrupted"_utf16);
 
             // 3. Set the element's networkState attribute to the NETWORK_IDLE value.
             m_network_state = NetworkState::Idle;
@@ -2126,7 +2165,7 @@ void HTMLMediaElement::process_media_data(FetchingStatus fetching_status)
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#dedicated-media-source-failure-steps
-void HTMLMediaElement::handle_media_source_failure(Span<GC::Ref<WebIDL::Promise>> promises, String error_message)
+void HTMLMediaElement::handle_media_source_failure(Span<GC::Ref<WebIDL::Promise>> promises, Utf16String error_message)
 {
     auto& realm = this->realm();
 
@@ -2169,6 +2208,7 @@ void HTMLMediaElement::forget_media_resource_specific_tracks()
         m_playback_manager->on_playback_state_change = nullptr;
     m_audio_tracks->remove_all_tracks();
     m_video_tracks->remove_all_tracks();
+    update_audio_play_state();
     m_playback_manager.clear();
     clear_compositor_video_frame();
     update_screen_wake_lock();
@@ -2682,10 +2722,25 @@ void HTMLMediaElement::notify_about_playing()
     if (m_playback_manager)
         m_playback_manager->play();
 
-    if (m_audio_tracks->has_enabled_track())
-        document().page().client().page_did_change_audio_play_state(AudioPlayState::Playing);
+    m_has_started_playback = true;
+    update_audio_play_state();
 
     update_screen_wake_lock();
+}
+
+void HTMLMediaElement::update_audio_play_state()
+{
+    // AD-HOC: Browser chrome should indicate that this element is playing audio only while it can produce audible
+    //         output. Remember the state reported for each element so that changes to any input remain balanced.
+    auto const is_playing_audio = m_has_started_playback
+        && m_audio_tracks->has_enabled_track()
+        && effective_media_volume() > 0;
+    if (m_is_playing_audio == is_playing_audio)
+        return;
+
+    m_is_playing_audio = is_playing_audio;
+    document().page().client().page_did_change_audio_play_state(
+        m_is_playing_audio ? AudioPlayState::Playing : AudioPlayState::Paused);
 }
 
 void HTMLMediaElement::set_show_poster(bool show_poster)
@@ -2707,11 +2762,12 @@ void HTMLMediaElement::set_paused(bool paused)
     m_paused = paused;
 
     if (m_paused) {
+        m_has_started_playback = false;
+
         if (m_playback_manager)
             m_playback_manager->pause();
 
-        if (m_audio_tracks->has_enabled_track())
-            document().page().client().page_did_change_audio_play_state(AudioPlayState::Paused);
+        update_audio_play_state();
     }
 
     update_screen_wake_lock();

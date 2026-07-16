@@ -220,7 +220,10 @@ double Length::container_relative_length_to_px_without_rounding(ResolutionContex
 
         auto paintable_box = query_container->unsafe_paintable_box();
         if (!paintable_box) {
-            if (!subject.document().layout_is_up_to_date())
+            // A running partial relayout pass reports layout as up to date, but a container
+            // with no paintable yet still needs the post-layout evaluation, which routes the
+            // follow-up pass to the full layout path that resolves the container's size.
+            if (!subject.document().layout_is_up_to_date() || subject.document().is_running_update_layout())
                 const_cast<DOM::Document&>(subject.document()).set_needs_container_query_evaluation_after_layout(*query_container);
             return 0.0;
         }
@@ -347,6 +350,24 @@ void Length::serialize(StringBuilder& builder, SerializationMode serialization_m
     if (serialization_mode == SerializationMode::ResolvedValue && is_absolute() && m_unit != LengthUnit::Px) {
         serialize_a_number(builder, absolute_length_to_px().to_double());
         builder.append("px"sv);
+        return;
+    }
+    serialize_a_number(builder, m_value);
+    builder.append(unit_name());
+}
+
+void Length::serialize(Utf16StringBuilder& builder, SerializationMode serialization_mode) const
+{
+    // https://drafts.csswg.org/cssom/#serialize-a-css-value
+    // -> <length>
+    // The <number> component serialized as per <number> followed by the unit in its canonical form as defined in its
+    // respective specification.
+
+    // FIXME: Manually skip this for px so we avoid rounding errors in absolute_length_to_px.
+    //        Maybe provide alternative functions that don't produce CSSPixels?
+    if (serialization_mode == SerializationMode::ResolvedValue && is_absolute() && m_unit != LengthUnit::Px) {
+        serialize_a_number(builder, absolute_length_to_px().to_double());
+        builder.append_ascii("px"sv);
         return;
     }
     serialize_a_number(builder, m_value);

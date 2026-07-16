@@ -21,6 +21,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
 #include <AK/Utf16StringBuilder.h>
+#include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
 #include <LibCore/Timer.h>
 #include <LibGC/RootVector.h>
@@ -110,6 +111,8 @@
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
+#include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -178,11 +181,13 @@
 #include <LibWeb/HighResolutionTime/Performance.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/CharacterTypes.h>
+#include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Infra/Strings.h>
 #include <LibWeb/IntersectionObserver/IntersectionObserver.h>
 #include <LibWeb/Layout/BlockFormattingContext.h>
 #include <LibWeb/Layout/SVGFormattingContext.h>
 #include <LibWeb/Layout/SVGSVGBox.h>
+#include <LibWeb/Layout/ScrollableOverflow.h>
 #include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Layout/TextOffsetMapping.h>
 #include <LibWeb/Layout/TreeBuilder.h>
@@ -240,7 +245,7 @@ static void dump_style_invalidation_counters(Document const& document)
 {
     auto const& counters = document.style_invalidation_counters();
     dbgln("Style invalidation counters for {}: styleInvalidations={}, fullStyleInvalidations={}, elementStyleRecomputations={}, elementStyleNoopRecomputations={}, elementInheritedStyleRecomputations={}, elementInheritedStyleNoopRecomputations={}, previousSiblingInvalidationWalkVisits={}, mediaRuleEvaluations={}, hasAncestorWalkInvocations={}, hasAncestorWalkVisits={}, hasAncestorSiblingElementChecks={}, hasInvalidationMetadataCandidates={}, hasMatchInvocations={}, hasResultCacheHits={}, hasResultCacheMisses={}",
-        document.url_string(),
+        document.url().to_string(),
         counters.style_invalidations,
         counters.full_style_invalidations,
         counters.element_style_recomputations,
@@ -332,8 +337,8 @@ static GC::Ref<HTML::BrowsingContext> obtain_a_browsing_context_to_use_for_a_nav
     return new_browsing_context;
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#initialise-the-document-object
-WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, String content_type, HTML::NavigationParams const& navigation_params)
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params)
 {
     // 1. Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams.
     auto browsing_context = obtain_a_browsing_context_to_use_for_a_navigation_response(navigation_params);
@@ -469,7 +474,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
 
     // NOTE: Non-standard: Pull out the Content-Language header to determine the document's language.
     if (auto maybe_http_content_language = navigation_params.response->header_list()->get("Content-Language"sv); maybe_http_content_language.has_value()) {
-        if (auto maybe_content_language = String::from_byte_string(maybe_http_content_language.value()); !maybe_content_language.is_error())
+        if (auto maybe_content_language = Utf16String::try_from_utf8(maybe_http_content_language->view()); !maybe_content_language.is_error())
             document->m_http_content_language = maybe_content_language.release_value();
     }
 
@@ -490,18 +495,31 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // 14. If navigationParams's request is non-null, then:
     if (navigation_params.request) {
         // 1. Set document's referrer to the empty string.
-        document->m_referrer = String {};
+        document->m_referrer = {};
 
         // 2. Let referrer be navigationParams's request's referrer.
         auto const& referrer = navigation_params.request->referrer();
 
         // 3. If referrer is a URL record, then set document's referrer to the serialization of referrer.
         if (referrer.has<URL::URL>()) {
-            document->m_referrer = referrer.get<URL::URL>().serialize();
+            document->m_referrer = utf16_string_from_url_ascii(referrer.get<URL::URL>().serialize());
         }
     }
 
-    // FIXME: 15: If navigationParams's fetch controller is not null, then:
+    // AD-HOC: Retain the navigation fetch controller so aborting the document can cancel the main resource after
+    //         response commitment. Navigation fetches are not included in the document's subresource fetch group.
+    if (navigation_params.fetch_controller)
+        document->m_ongoing_navigation_fetch_controller = navigation_params.fetch_controller;
+
+    // FIXME: 15. If navigationParams's fetch controller is not null:
+    //            1. Let fullTimingInfo be the result of extracting the full timing info from navigationParams's fetch controller.
+    //            2. Let redirectCount be 0.
+    //            3. If navigationParams's response's has cross-origin redirects is false, or all of the following are true:
+    //                - navigationParams's request's client is null, or navigationParams's request's referrer is not "no-referrer", and
+    //                - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
+    //               then set redirectCount to navigationParams's request's redirect count.
+    //            4. Create the navigation timing entry for document, given fullTimingInfo, redirectCount, navigationTimingType,
+    //               navigationParams's response's service worker timing info, and navigationParams's response's body info.
 
     // FIXME: 16. Create the navigation timing entry for document, with navigationParams's response's timing info,
     //        redirectCount, navigationParams's navigation timing type, and navigationParams's response's service
@@ -510,8 +528,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // 17. If navigationParams's response has a `Refresh` header, then:
     if (auto maybe_refresh = navigation_params.response->header_list()->get("Refresh"sv); maybe_refresh.has_value()) {
         // 1. Let value be the isomorphic decoding of the value of the header.
-        auto decoded_value = TextCodec::isomorphic_decode(maybe_refresh.value());
-        auto value = Utf16String::from_utf8(decoded_value.bytes_as_string_view());
+        auto value = TextCodec::isomorphic_decode_to_utf16(maybe_refresh.value());
 
         // 2. Run the shared declarative refresh steps with document and value.
         document->shared_declarative_refresh_steps(value, nullptr);
@@ -565,27 +582,31 @@ Document::Document(JS::Realm& realm, URL::URL const& url)
     m_is_decoded_svg = m_page->client().is_svg_page_client();
 
     m_cursor_blink_timer = heap().allocate<GC::Timer>();
-    m_cursor_blink_timer->start_repeating(500, GC::create_function(heap(), [this] {
-        auto cursor_position = this->cursor_position();
-        if (!cursor_position)
-            return;
-
-        auto navigable = this->navigable();
-        if (!navigable || !navigable->is_focused())
-            return;
-
-        auto node = cursor_position->node();
-        if (auto* text = as_if<DOM::Text>(*node)) {
-            auto* layout_text_node = as_if<Layout::TextNode>(text->unsafe_layout_node());
-            if (!layout_text_node)
+    // NB: In test mode, the caret must not blink so we can deterministically generate display lists. The blink state
+    //     is set whenever the cursor moves (see reset_cursor_blink_cycle()), so the caret is still painted.
+    if (!HTML::Window::in_test_mode()) {
+        m_cursor_blink_timer->start_repeating(500, GC::create_function(heap(), [this] {
+            auto cursor_position = this->cursor_position();
+            if (!cursor_position)
                 return;
-            m_cursor_blink_state = !m_cursor_blink_state;
-            layout_text_node->set_needs_repaint();
-        } else if (node->unsafe_paintable()) {
-            m_cursor_blink_state = !m_cursor_blink_state;
-            node->set_needs_repaint();
-        }
-    }));
+
+            auto navigable = this->navigable();
+            if (!navigable || !navigable->is_focused())
+                return;
+
+            auto node = cursor_position->node();
+            if (auto* text = as_if<DOM::Text>(*node)) {
+                auto* layout_text_node = as_if<Layout::TextNode>(text->unsafe_layout_node());
+                if (!layout_text_node)
+                    return;
+                m_cursor_blink_state = !m_cursor_blink_state;
+                layout_text_node->set_needs_repaint();
+            } else if (node->unsafe_paintable()) {
+                m_cursor_blink_state = !m_cursor_blink_state;
+                node->set_needs_repaint();
+            }
+        }));
+    }
 
     HTML::main_thread_event_loop().register_document({}, *this);
 }
@@ -711,6 +732,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_pending_parsing_blocking_svg_script);
     visitor.visit(m_history);
     visitor.visit(m_html_parser_end_state);
+    visitor.visit(m_ongoing_navigation_fetch_controller);
     visitor.visit(m_style_computer);
     visitor.visit(m_font_computer);
     visitor.visit(m_browsing_context);
@@ -772,6 +794,8 @@ void Document::visit_edges(Cell::Visitor& visitor)
 
     visitor.visit(m_adopted_style_sheets);
     visitor.visit(m_script_blocking_style_sheet_set);
+    visitor.visit(m_style_scopes_with_pending_has_invalidations);
+    m_sheet_set_style_cache_registry.visit_edges(visitor);
 
     visitor.visit(m_active_view_transition);
     visitor.visit(m_dynamic_view_transition_style_sheet);
@@ -788,6 +812,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_dialog_pointerdown_target);
     visitor.visit(m_console_client);
     visitor.visit(m_cursor_blink_timer);
+    visitor.visit(m_previously_repainted_cursor_position);
     visitor.visit(m_editing_host_manager);
     visitor.visit(m_local_storage_holder);
     visitor.visit(m_session_storage_holder);
@@ -799,11 +824,11 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_ancestor_origins_list);
 }
 
-String const& Document::content_blocker_style_sheet()
+Utf16String const& Document::content_blocker_style_sheet()
 {
     if (is_decoded_svg()) {
         if (!m_content_blocker_style_sheet.has_value())
-            m_content_blocker_style_sheet = String {};
+            m_content_blocker_style_sheet = Utf16String {};
         return m_content_blocker_style_sheet.value();
     }
 
@@ -927,7 +952,7 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Vector<TrustedT
             relevant_global_object(*this),
             string.to_string(),
             sink,
-            TrustedTypes::Script.to_string()));
+            TrustedTypes::Script.view()));
         string.clear();
         string.append(new_string.utf16_view());
     }
@@ -972,7 +997,7 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Vector<TrustedT
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
-WebIDL::ExceptionOr<Document*> Document::open(Optional<String> const&, Optional<String> const&)
+WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Optional<Utf16String> const&)
 {
     // 1. If document is an XML document, then throw an "InvalidStateError" DOMException.
     if (m_type == Type::XML)
@@ -1005,7 +1030,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<String> const&, Optional<
     // AD-HOC: Pending navigations can also sit in m_pending_navigations, so we need to cancel those too.
     if (auto navigable = this->navigable()) {
         navigable->clear_pending_navigations();
-        if (navigable->ongoing_navigation().has<String>())
+        if (navigable->ongoing_navigation().has<Utf16String>())
             navigable->stop_loading();
     }
 
@@ -1071,7 +1096,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<String> const&, Optional<
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open-window
-WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> Document::open(StringView url, StringView name, StringView features)
+WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> Document::open(Utf16View url, Utf16View name, Utf16View features)
 {
     // 1. If this is not fully active, then throw an "InvalidAccessError" DOMException.
     if (!is_fully_active())
@@ -1223,7 +1248,7 @@ GC::Ptr<HTML::HTMLTitleElement> Document::title_element()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
-Utf16String Document::dir() const
+Utf16FlyString Document::dir() const
 {
     // The dir IDL attribute on Document objects must reflect the dir content attribute of the html
     // element, if any, limited to only known values. If there is no such element, then the
@@ -1235,7 +1260,7 @@ Utf16String Document::dir() const
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
-void Document::set_dir(Utf16String const& dir)
+void Document::set_dir(Utf16View dir)
 {
     // The dir IDL attribute on Document objects must reflect the dir content attribute of the html
     // element, if any, limited to only known values. If there is no such element, then the
@@ -1282,19 +1307,24 @@ WebIDL::ExceptionOr<void> Document::set_body(HTML::HTMLElement* new_body)
 // https://html.spec.whatwg.org/multipage/dom.html#document.title
 Utf16String Document::title() const
 {
-    Utf16String value;
+    Utf16String svg_title;
+    Optional<Utf16String> html_title;
+    Utf16View value = u""sv;
 
     // 1. If the document element is an SVG svg element, then let value be the child text content of the first SVG title
     //    element that is a child of the document element.
     if (auto const* document_element = this->document_element(); is<SVG::SVGSVGElement>(document_element)) {
-        if (auto const* title_element = document_element->first_child_of_type<SVG::SVGTitleElement>())
-            value = title_element->child_text_content();
+        if (auto const* title_element = document_element->first_child_of_type<SVG::SVGTitleElement>()) {
+            svg_title = title_element->child_text_content();
+            value = svg_title.utf16_view();
+        }
     }
 
     // 2. Otherwise, let value be the child text content of the title element, or the empty string if the title element
     //    is null.
     else if (auto title_element = this->title_element()) {
-        value = title_element->text_content().value_or({});
+        html_title = title_element->text_content();
+        value = html_title.has_value() ? html_title->utf16_view() : u""sv;
     }
 
     // 3. Strip and collapse ASCII whitespace in value.
@@ -1305,7 +1335,7 @@ Utf16String Document::title() const
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#document.title
-WebIDL::ExceptionOr<void> Document::set_title(Utf16String const& title)
+WebIDL::ExceptionOr<void> Document::set_title(Utf16View title)
 {
     auto* document_element = this->document_element();
 
@@ -1377,6 +1407,7 @@ void Document::tear_down_layout_tree()
     m_hit_test_display_list = nullptr;
     m_layout_root = nullptr;
     m_paintable = nullptr;
+    m_scrollable_overflow_contained_boxes_from_last_layout.clear();
     m_needs_full_layout_tree_update = true;
 }
 
@@ -1544,8 +1575,8 @@ void Document::respond_to_base_url_changes(URL::URL const& old_document_url, URL
             return TraversalDecision::Continue;
 
         auto href = element->get_attribute_value(HTML::AttributeNames::href);
-        auto old_target_url = DOMURL::parse(href, old_base_url, encoding);
-        auto new_target_url = base_url_unchanged ? old_target_url : DOMURL::parse(href, new_base_url, encoding);
+        auto old_target_url = DOMURL::parse(href, old_base_url, encoding.utf16_view());
+        auto new_target_url = base_url_unchanged ? old_target_url : DOMURL::parse(href, new_base_url, encoding.utf16_view());
 
         if (local_link_match(old_target_url, old_document_url) != local_link_match(new_target_url, new_document_url)) {
             element->invalidate_style(
@@ -1617,7 +1648,7 @@ URL::URL Document::base_url() const
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
-Optional<URL::URL> Document::encoding_parse_url(StringView url) const
+Optional<URL::URL> Document::encoding_parse_url(Utf16View url) const
 {
     // 1. Let encoding be UTF-8.
     // 2. If environment is a Document object, then set encoding to environment's character encoding.
@@ -1630,17 +1661,11 @@ Optional<URL::URL> Document::encoding_parse_url(StringView url) const
     auto base_url = this->base_url();
 
     // 5. Return the result of applying the URL parser to url, with baseURL and encoding.
-    return DOMURL::parse(url, base_url, encoding);
-}
-
-Optional<URL::URL> Document::encoding_parse_url(Utf16View url) const
-{
-    auto encoding = encoding_or_default();
-    return DOMURL::parse(url, base_url(), encoding);
+    return DOMURL::parse(url, base_url, encoding.utf16_view());
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-and-serializing-a-url
-Optional<String> Document::encoding_parse_and_serialize_url(StringView url) const
+Optional<Utf16String> Document::encoding_parse_and_serialize_url(Utf16View url) const
 {
     // 1. Let url be the result of encoding-parsing a URL given url, relative to environment.
     auto parsed_url = encoding_parse_url(url);
@@ -1650,15 +1675,7 @@ Optional<String> Document::encoding_parse_and_serialize_url(StringView url) cons
         return {};
 
     // 3. Return the result of applying the URL serializer to url.
-    return parsed_url->serialize();
-}
-
-Optional<String> Document::encoding_parse_and_serialize_url(Utf16String const& url) const
-{
-    auto parsed_url = encoding_parse_url(url);
-    if (!parsed_url.has_value())
-        return {};
-    return parsed_url->serialize();
+    return utf16_string_from_url_ascii(parsed_url->serialize());
 }
 
 void Document::invalidate_layout_tree(InvalidateLayoutTreeReason reason)
@@ -1668,9 +1685,36 @@ void Document::invalidate_layout_tree(InvalidateLayoutTreeReason reason)
     tear_down_layout_tree();
 }
 
-void Document::mark_svg_root_as_needing_relayout(Layout::SVGSVGBox& svg_root)
+void Document::PartialRelayoutInvalidation::record_boundary(Layout::Box& box)
 {
-    m_svg_roots_needing_relayout.set(svg_root.make_weak_ptr<Layout::SVGSVGBox>());
+    m_registered_roots.set(box.make_weak_ptr<Layout::Box>());
+}
+
+void Document::PartialRelayoutInvalidation::record_escape(PartialRelayoutEscapeReason reason)
+{
+    dbgln_if(UPDATE_LAYOUT_DEBUG, "Pending updates escape partial relayout boundaries ({})", to_string(reason));
+    m_escapes = true;
+}
+
+void Document::PartialRelayoutInvalidation::clear_escape(PartialRelayoutEscapeClearReason reason)
+{
+    if (m_escapes)
+        dbgln_if(UPDATE_LAYOUT_DEBUG, "Pending updates no longer escape partial relayout boundaries ({})", to_string(reason));
+    m_escapes = false;
+}
+
+// Anchor names publish geometry that anchor() functions on positioned boxes anywhere in the
+// document consume, and only a full layout pass re-resolves all of them, so anchor positioning
+// in use takes updates off the partial relayout path entirely.
+bool Document::any_anchor_names_are_registered() const
+{
+    if (m_anchor_name_map.has_registered_names())
+        return true;
+    for (auto const& shadow_root : m_shadow_roots) {
+        if (shadow_root.anchor_name_map().has_registered_names())
+            return true;
+    }
+    return false;
 }
 
 void Document::set_needs_container_query_evaluation_after_layout(Element const& query_container)
@@ -1678,32 +1722,102 @@ void Document::set_needs_container_query_evaluation_after_layout(Element const& 
     m_query_containers_needing_container_query_evaluation_after_layout.set(const_cast<Element&>(query_container));
 }
 
-static void relayout_svg_root(Layout::SVGSVGBox& svg_root)
+static void compute_subtree_layout(Layout::Box& subtree_root, Layout::LayoutState& layout_state, Painting::Paintable const& root_geometry_source)
 {
-    Layout::LayoutState layout_state(svg_root);
+    // The boundary's own size and position are frozen at the previous layout's values.
+    layout_state.populate_from_paintable(subtree_root, root_geometry_source);
 
-    // Pre-populate the svg_root itself.
-    if (auto paintable = svg_root.paintable_box())
-        layout_state.populate_from_paintable(svg_root, *paintable);
-
-    // Pre-populate the viewport for position:fixed elements inside <foreignObject>.
-    auto& viewport = svg_root.root();
+    // Pre-populate the viewport for position:fixed elements inside the subtree.
+    auto& viewport = subtree_root.root();
     if (auto paintable = viewport.paintable_box())
         layout_state.populate_from_paintable(viewport, *paintable);
 
-    auto const& svg_state = layout_state.get(svg_root);
-    auto content_width = svg_state.content_width();
-    auto content_height = svg_state.content_height();
+    auto const& root_state = layout_state.get(subtree_root);
+    auto available_space = Layout::AvailableSpace(
+        Layout::AvailableSize::make_definite(root_state.content_width()),
+        Layout::AvailableSize::make_definite(root_state.content_height()));
 
-    Layout::SVGFormattingContext svg_context(layout_state, Layout::LayoutMode::Normal, svg_root, nullptr);
-    auto available_space = Layout::AvailableSpace(Layout::AvailableSize::make_definite(content_width), Layout::AvailableSize::make_definite(content_height));
-    svg_context.run(Layout::LayoutInput { available_space });
-    layout_state.commit(svg_root);
+    auto context = Layout::FormattingContext::create_independent_formatting_context_if_needed(
+        layout_state, Layout::LayoutMode::Normal, subtree_root, nullptr);
+    VERIFY(context);
 
-    svg_root.for_each_in_inclusive_subtree([](auto& node) {
+    // NOTE: containing_block_constraints stays empty: the subtree root has definite sizes in
+    //       both axes, so nothing below it resolves percentages against inherited constraints.
+    context->run(Layout::LayoutInput { available_space });
+
+    // Lay out the subtree root's own absolutely positioned children, like the parent formatting
+    // context would do after dimensioning the root box during a full layout.
+    context->parent_context_did_dimension_child_root_box();
+}
+
+static void relayout_subtree(Layout::Box& subtree_root, Painting::Paintable& old_paintable)
+{
+    Layout::LayoutState layout_state(subtree_root, Layout::LayoutState::Purpose::Commit);
+    // Absolutely positioned boundaries re-resolve their own size and position by replaying
+    // their layout from saved inputs; SVG root boundaries keep the frozen geometry from the
+    // previous layout, taken from the old paintable since a replaced box no longer has one.
+    if (subtree_root.is_absolutely_positioned())
+        Layout::FormattingContext::layout_absolutely_positioned_element_from_saved_inputs(layout_state, subtree_root);
+    else
+        compute_subtree_layout(subtree_root, layout_state, old_paintable);
+    // The commit takes over the old paintable's position in the paint tree, whether the
+    // subtree root reuses it (a surviving box) or replaces it (a rebuilt box).
+    layout_state.commit(subtree_root, old_paintable);
+
+    subtree_root.for_each_in_inclusive_subtree([](auto& node) {
         node.reset_needs_layout_update();
         return TraversalDecision::Continue;
     });
+}
+
+// The pre-order traversal visits ancestors before the descendants that mark them, so clearing
+// the flag on visit and marking upwards compose within one walk.
+void Document::recompute_containing_block_and_derive_abspos_escape_flags(Layout::Node& layout_node)
+{
+    layout_node.recompute_containing_block({});
+
+    auto* box = as_if<Layout::Box>(layout_node);
+    if (!box)
+        return;
+    box->set_abspos_descendant_escapes(false);
+
+    if (!box->is_absolutely_positioned())
+        return;
+    auto const* containing_block = box->containing_block();
+    for (auto* ancestor = box->parent(); ancestor && ancestor != containing_block; ancestor = ancestor->parent()) {
+        if (auto* ancestor_box = as_if<Layout::Box>(*ancestor))
+            ancestor_box->set_abspos_descendant_escapes(true);
+    }
+}
+
+// Refreshes every structure derived from committed layout results, shared by the partial and
+// full layout paths so neither can forget one.
+void Document::after_layout_commit(LayoutTreeChanged layout_tree_changed)
+{
+    // NB: Called during layout update.
+    m_layout_root->invalidate_text_blocks_cache();
+
+    invalidate_stacking_context_tree();
+    set_needs_to_record_display_list();
+    set_needs_to_refresh_scroll_state(true);
+
+    unsafe_paintable()->reassign_scroll_frames();
+
+    set_needs_accumulated_visual_contexts_update(true);
+    update_paint_and_hit_testing_properties_if_needed();
+
+    // Selection state lives on paintable fragments, which the commit has rebuilt.
+    if (auto range = get_selection()->range())
+        unsafe_paintable()->recompute_selection_states(*range);
+
+    if (layout_tree_changed == LayoutTreeChanged::Yes) {
+        // Broadcast the current viewport rect to any new paintables, so they know whether
+        // they're visible or not, and re-collect the content-visibility:auto set.
+        inform_all_viewport_clients_about_the_current_viewport_rect();
+        collect_paintable_boxes_with_auto_content_visibility();
+    }
+
+    m_document->set_needs_repaint();
 }
 
 static void propagate_scrollbar_width_to_viewport(Element& root_element, Layout::Viewport& viewport)
@@ -1719,34 +1833,46 @@ static void propagate_scrollbar_width_to_viewport(Element& root_element, Layout:
 // https://drafts.csswg.org/css-overflow-3/#overflow-propagation
 static void propagate_overflow_to_viewport(Element& root_element, Layout::Viewport& viewport)
 {
+    auto& viewport_computed_values = viewport.mutable_computed_values();
+    viewport_computed_values.set_overflow_x(CSS::Overflow::Auto);
+    viewport_computed_values.set_overflow_y(CSS::Overflow::Auto);
+
     // https://drafts.csswg.org/css-contain-2/#contain-property
     // Additionally, when any containments are active on either the HTML <html> or <body> elements, propagation of
     // properties from the <body> element to the initial containing block, the viewport, or the canvas background, is
     // disabled. Notably, this affects:
     // - 'overflow' and its longhands (see CSS Overflow 3 § 3.3 Overflow Viewport Propagation)
-    if (root_element.is_html_html_element() && !root_element.computed_properties()->contain().is_empty())
-        return;
-
     auto* body_element = root_element.first_child_of_type<HTML::HTMLBodyElement>();
+    bool body_element_can_propagate_overflow = body_element
+        && !body_element->computed_properties()->display().is_none()
+        && body_element->unsafe_layout_node();
+    bool body_propagation_is_disabled_by_containment = root_element.is_html_html_element() && !root_element.computed_properties()->contain().is_empty();
     if (body_element && !body_element->computed_properties()->contain().is_empty())
-        return;
+        body_propagation_is_disabled_by_containment = true;
 
     // UAs must apply the overflow-* values set on the root element to the viewport
     // when the root element’s display value is not none.
-    // NB: Called during layout tree construction.
-    auto overflow_origin_node = root_element.unsafe_layout_node();
-    auto& viewport_computed_values = viewport.mutable_computed_values();
+    auto root_element_layout_node = root_element.unsafe_layout_node();
+    auto& root_element_layout_values = root_element_layout_node->mutable_computed_values();
+    auto const& root_element_computed_properties = *root_element.computed_properties();
+    root_element_layout_values.set_overflow_x(root_element_computed_properties.overflow_x());
+    root_element_layout_values.set_overflow_y(root_element_computed_properties.overflow_y());
+    if (body_element_can_propagate_overflow) {
+        auto& body_element_layout_values = body_element->unsafe_layout_node()->mutable_computed_values();
+        auto const& body_element_computed_properties = *body_element->computed_properties();
+        body_element_layout_values.set_overflow_x(body_element_computed_properties.overflow_x());
+        body_element_layout_values.set_overflow_y(body_element_computed_properties.overflow_y());
+    }
+
+    auto overflow_origin_node = root_element_layout_node;
 
     // However, when the root element is an [HTML] html element (including XML syntax for HTML)
     // whose overflow value is visible (in both axes), and that element has as a child
     // a body element whose display value is also not none,
     // user agents must instead apply the overflow-* values of the first such child element to the viewport.
-    if (root_element.is_html_html_element()) {
-        auto root_element_layout_node = root_element.unsafe_layout_node();
-        auto& root_element_computed_values = root_element_layout_node->mutable_computed_values();
-        if (root_element_computed_values.overflow_x() == CSS::Overflow::Visible && root_element_computed_values.overflow_y() == CSS::Overflow::Visible) {
-            auto* body_element = root_element.first_child_of_type<HTML::HTMLBodyElement>();
-            if (body_element && body_element->unsafe_layout_node())
+    if (root_element.is_html_html_element() && !body_propagation_is_disabled_by_containment) {
+        if (root_element_computed_properties.overflow_x() == CSS::Overflow::Visible && root_element_computed_properties.overflow_y() == CSS::Overflow::Visible) {
+            if (body_element_can_propagate_overflow)
                 overflow_origin_node = body_element->unsafe_layout_node();
         }
     }
@@ -1780,6 +1906,164 @@ void Document::update_layout_if_needed_for_node(Node const& node, UpdateLayoutRe
         update_layout(reason);
 }
 
+bool Document::needs_style_update_after_layout()
+{
+    return !m_query_containers_needing_container_query_evaluation_after_layout.is_empty()
+        || m_needs_animated_style_update
+        || m_needs_invalidation_of_elements_affected_by_has
+        || m_style_invalidator->has_pending_invalidations()
+        || needs_full_style_update()
+        || needs_style_update()
+        || child_needs_style_update();
+}
+
+// Attempts to satisfy the pending layout update by re-laying out only the registered partial
+// relayout boundary subtrees. Runs the incremental layout tree build itself when tree updates
+// are pending (consuming `needs_layout_tree_rebuild`), so an ineligible update continues to
+// the full layout path without rebuilding again.
+Document::PartialRelayoutResult Document::try_partial_relayout(HashTable<WeakPtr<Layout::Box>> registered_partial_relayout_roots, bool& needs_layout_tree_rebuild, bool should_collect_devtools_layout_data)
+{
+    if (!m_layout_root
+        || needs_full_layout_tree_update()
+        || m_partial_relayout_invalidation.escapes()
+        || registered_partial_relayout_roots.is_empty()
+        || m_layout_root->needs_layout_update()
+        || !m_query_containers_needing_container_query_evaluation_after_layout.is_empty()
+        || layout_node_indices_outgrew_dense_range()
+        || should_collect_devtools_layout_data
+        || any_anchor_names_are_registered())
+        return PartialRelayoutResult::NotEligible;
+
+    bool layout_tree_was_built_in_partial_branch = false;
+    bool pending_updates_escaped_during_partial_build = false;
+    Vector<Layout::Node*> rebuilt_subtree_roots;
+    if (needs_layout_tree_rebuild) {
+        auto tree_build_timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
+        Layout::TreeBuilder tree_builder;
+        m_layout_root = as<Layout::Viewport>(*tree_builder.build(*this));
+        needs_layout_tree_rebuild = false;
+        layout_tree_was_built_in_partial_branch = true;
+        pending_updates_escaped_during_partial_build = m_partial_relayout_invalidation.escapes()
+            || tree_builder.layout_tree_update_escaped_rebuild_roots();
+        m_partial_relayout_invalidation.clear_escape(PartialRelayoutEscapeClearReason::PartialLayoutTreeBuild);
+        rebuilt_subtree_roots = tree_builder.rebuilt_subtree_roots();
+
+        if constexpr (UPDATE_LAYOUT_DEBUG) {
+            dbgln("TREEBUILD {} µs", tree_build_timer.elapsed_time().to_microseconds());
+        }
+    }
+
+    if (m_layout_root->needs_layout_update() || pending_updates_escaped_during_partial_build)
+        return PartialRelayoutResult::NotEligible;
+
+    // Nodes created by the incremental build have no containing blocks assigned yet, and the
+    // mutation may have moved where existing out-of-flow descendants belong; recompute both so
+    // boundary qualification below reads facts matching the just-built tree.
+    for (auto* rebuilt_root : rebuilt_subtree_roots) {
+        rebuilt_root->for_each_in_inclusive_subtree([](Layout::Node& node) {
+            recompute_containing_block_and_derive_abspos_escape_flags(node);
+            return TraversalDecision::Continue;
+        });
+    }
+
+    // Collect the live boundary set from the post-build tree: registered boundaries that
+    // survived the build, plus the nearest boundary containing each rebuilt subtree - which
+    // re-discovers a boundary whose own box the build replaced, since the saved layout inputs
+    // carried over to the replacement.
+    struct PartialRelayoutRoot {
+        Layout::Box* box { nullptr };
+        RefPtr<Painting::Paintable> old_paintable;
+    };
+    Vector<PartialRelayoutRoot> partial_relayout_roots;
+    HashTable<Layout::Box*> collected_boundaries;
+    auto collect_boundary = [&](Layout::Box& box, bool box_was_replaced) {
+        if (collected_boundaries.set(&box) != AK::HashSetResult::InsertedNewEntry)
+            return true;
+
+        RefPtr<Painting::Paintable> old_paintable = box.paintable_box();
+        if (!old_paintable && box_was_replaced && box.dom_node()) {
+            // A replaced box has no paintable yet; the previous one stays referenced by the
+            // DOM node until the next commit replaces it there.
+            old_paintable = box.dom_node()->unsafe_paintable();
+        }
+        if (!old_paintable)
+            return false;
+
+        // A replaced box applies the saved-inputs validity check unconditionally: the change
+        // that drove the replacement cannot be classified anymore.
+        bool saved_inputs_may_be_style_stale = box.needs_own_geometry_update() || box_was_replaced;
+        if (saved_inputs_may_be_style_stale && box.is_absolutely_positioned() && !Layout::FormattingContext::can_replay_saved_abspos_layout_inputs_after_style_change(box))
+            return false;
+
+        partial_relayout_roots.append({
+            .box = &box,
+            .old_paintable = old_paintable,
+        });
+        return true;
+    };
+
+    for (auto const& root : registered_partial_relayout_roots) {
+        auto* box = root.ptr();
+        // A boundary that did not survive the build was either replaced (re-discovered
+        // through the rebuilt subtree roots below) or removed together with the dirt
+        // inside it (the removal dirtied its parent, whose own marking covers the
+        // mutation).
+        if (!box || !box->parent())
+            continue;
+        if (!box->is_partial_relayout_boundary() || !collect_boundary(*box, false))
+            return PartialRelayoutResult::NotEligible;
+    }
+
+    for (auto* rebuilt_root : rebuilt_subtree_roots) {
+        // Every rebuilt subtree must lie inside a boundary for its dirt to be confined.
+        // The rebuilt box itself may qualify with its paintable still pending; boundaries
+        // above it were not replaced and must have one.
+        Layout::Box* containing_boundary = nullptr;
+        if (auto* rebuilt_box = as_if<Layout::Box>(*rebuilt_root); rebuilt_box && rebuilt_box->is_partial_relayout_boundary(Layout::RequireExistingPaintable::No))
+            containing_boundary = rebuilt_box;
+        for (auto* ancestor = rebuilt_root->parent(); !containing_boundary && ancestor; ancestor = ancestor->parent()) {
+            if (auto* ancestor_box = as_if<Layout::Box>(*ancestor); ancestor_box && ancestor_box->is_partial_relayout_boundary())
+                containing_boundary = ancestor_box;
+        }
+        if (!containing_boundary || !collect_boundary(*containing_boundary, containing_boundary == rebuilt_root))
+            return PartialRelayoutResult::NotEligible;
+    }
+
+    // A root nested inside another root is relaid out as part of the ancestor's subtree.
+    partial_relayout_roots.remove_all_matching([&](auto const& root) {
+        for (auto* ancestor = root.box->parent(); ancestor; ancestor = ancestor->parent()) {
+            if (auto* ancestor_box = as_if<Layout::Box>(*ancestor); ancestor_box && collected_boundaries.contains(ancestor_box))
+                return true;
+        }
+        return false;
+    });
+
+    if (partial_relayout_roots.is_empty())
+        return PartialRelayoutResult::NotEligible;
+
+    for (auto const& root : partial_relayout_roots) {
+        relayout_subtree(*root.box, *root.old_paintable);
+        // NB: The subtree commit reset the root's descendant paintables, and the subtree's
+        //     new size may change ancestor scrollable overflow; scheduling the root covers both.
+        schedule_scrollable_overflow_recalculation(*root.box);
+    }
+
+    // The rebuild can replace boxes referenced by the contained-boxes map cached at the
+    // last full layout; refresh it before scheduled overflow measurement follows them.
+    if (layout_tree_was_built_in_partial_branch) {
+        auto work = Layout::collect_scrollable_overflow_measurement_work(*m_layout_root);
+        m_scrollable_overflow_contained_boxes_from_last_layout = move(work.contained_boxes_map);
+    }
+
+    update_scrollable_overflow(UpdateScrollableOverflowMode::Scheduled);
+    ++m_partial_layout_count;
+
+    after_layout_commit(layout_tree_was_built_in_partial_branch ? LayoutTreeChanged::Yes : LayoutTreeChanged::No);
+    if (needs_style_update_after_layout() || !layout_is_up_to_date())
+        return PartialRelayoutResult::NeedsAnotherLayoutPass;
+    return PartialRelayoutResult::Done;
+}
+
 void Document::update_layout(UpdateLayoutReason reason)
 {
     auto navigable = this->navigable();
@@ -1793,16 +2077,6 @@ void Document::update_layout(UpdateLayoutReason reason)
         page().client().flush_pending_dom_mutations();
     };
 
-    auto needs_style_update_after_layout = [&] {
-        return !m_query_containers_needing_container_query_evaluation_after_layout.is_empty()
-            || m_needs_animated_style_update
-            || m_needs_invalidation_of_elements_affected_by_has
-            || m_style_invalidator->has_pending_invalidations()
-            || needs_full_style_update()
-            || needs_style_update()
-            || child_needs_style_update();
-    };
-
     constexpr size_t max_container_query_layout_passes = 8;
     for (size_t layout_pass = 0; layout_pass < max_container_query_layout_passes; ++layout_pass) {
         update_style();
@@ -1811,38 +2085,27 @@ void Document::update_layout(UpdateLayoutReason reason)
         auto const force_devtools_layout_data_collection = should_collect_devtools_layout_data
             && reason == UpdateLayoutReason::InspectDevToolsLayoutData;
 
-        if (layout_is_up_to_date() && !force_devtools_layout_data_collection)
+        if (layout_is_up_to_date() && !force_devtools_layout_data_collection) {
+            update_scrollable_overflow(UpdateScrollableOverflowMode::Scheduled);
             return;
+        }
 
-        auto svg_roots_to_relayout = move(m_svg_roots_needing_relayout);
+        auto registered_partial_relayout_roots = m_partial_relayout_invalidation.take_registered_roots();
 
         // NOTE: If this is a document hosting <template> contents, layout is unnecessary.
         if (m_created_for_appropriate_template_contents)
             return;
 
-        auto const needs_layout_tree_rebuild = !m_layout_root || needs_layout_tree_update() || child_needs_layout_tree_update() || needs_full_layout_tree_update();
+        auto needs_layout_tree_rebuild = !m_layout_root || needs_layout_tree_update() || child_needs_layout_tree_update() || needs_full_layout_tree_update();
 
-        // Partial SVG relayout
-        if (!needs_layout_tree_rebuild && !svg_roots_to_relayout.is_empty() && !m_layout_root->needs_layout_update()) {
-            for (auto const& svg_root : svg_roots_to_relayout) {
-                if (svg_root)
-                    relayout_svg_root(*svg_root);
-            }
-
-            invalidate_stacking_context_tree();
-            set_needs_to_record_display_list();
-
-            set_needs_accumulated_visual_contexts_update(true);
-            update_paint_and_hit_testing_properties_if_needed();
-            m_document->set_needs_repaint();
+        switch (try_partial_relayout(move(registered_partial_relayout_roots), needs_layout_tree_rebuild, should_collect_devtools_layout_data)) {
+        case PartialRelayoutResult::Done:
             return;
+        case PartialRelayoutResult::NeedsAnotherLayoutPass:
+            continue;
+        case PartialRelayoutResult::NotEligible:
+            break;
         }
-
-        // Clear text blocks cache so we rebuild them on the next find action.
-        if (m_layout_root)
-            m_layout_root->invalidate_text_blocks_cache();
-
-        set_needs_to_record_display_list();
 
         auto* document_element = this->document_element();
         auto viewport_rect = navigable->viewport_rect();
@@ -1854,10 +2117,8 @@ void Document::update_layout(UpdateLayoutReason reason)
             m_layout_root = as<Layout::Viewport>(*tree_builder.build(*this));
 
             // NB: Called during layout update.
-            if (document_element && document_element->unsafe_layout_node()) {
-                propagate_overflow_to_viewport(*document_element, *m_layout_root);
+            if (document_element && document_element->unsafe_layout_node())
                 propagate_scrollbar_width_to_viewport(*document_element, *m_layout_root);
-            }
 
             set_needs_full_layout_tree_update(false);
 
@@ -1866,15 +2127,28 @@ void Document::update_layout(UpdateLayoutReason reason)
             }
         }
 
+        if (document_element && document_element->unsafe_layout_node()) {
+            propagate_overflow_to_viewport(*document_element, *m_layout_root);
+        } else {
+            m_layout_root->mutable_computed_values().set_overflow_x(CSS::Overflow::Auto);
+            m_layout_root->mutable_computed_values().set_overflow_y(CSS::Overflow::Auto);
+        }
+
         u32 layout_index_counter = 0;
         m_layout_root->for_each_in_inclusive_subtree([&](auto& layout_node) {
             if (auto* node_with_style = as_if<Layout::NodeWithStyle>(layout_node))
                 node_with_style->set_layout_index(layout_index_counter++);
 
-            layout_node.recompute_containing_block({});
+            recompute_containing_block_and_derive_abspos_escape_flags(layout_node);
 
             return TraversalDecision::Continue;
         });
+
+        // The walk above re-derived every fact partial relayout boundary qualification depends
+        // on, so pending changes that escaped classification are accounted for from here on.
+        m_partial_relayout_invalidation.clear_escape(PartialRelayoutEscapeClearReason::FullLayoutPass);
+
+        reset_layout_node_index_counter(layout_index_counter);
 
         Layout::LayoutState layout_state;
         layout_state.ensure_capacity(layout_index_counter);
@@ -1920,32 +2194,12 @@ void Document::update_layout(UpdateLayoutReason reason)
 
         layout_state.commit(*m_layout_root);
 
-        // Broadcast the current viewport rect to any new paintables, so they know whether they're visible or not.
-        inform_all_viewport_clients_about_the_current_viewport_rect();
+        style_invalidation_counters().relayouts_performed++;
+        update_scrollable_overflow(UpdateScrollableOverflowMode::AfterLayout);
 
-        m_document->set_needs_repaint();
+        ++m_full_layout_count;
 
-        // NB: Called during layout update.
-        unsafe_paintable()->assign_scroll_frames();
-
-        set_needs_accumulated_visual_contexts_update(true);
-        update_paint_and_hit_testing_properties_if_needed();
-
-        if (auto range = get_selection()->range()) {
-            unsafe_paintable()->recompute_selection_states(*range);
-        }
-
-        // Collect elements with content-visibility: auto. This is used in the HTML event loop to avoid traversing the whole tree every time.
-        Vector<WeakPtr<Painting::Paintable>> paintable_boxes_with_auto_content_visibility;
-        unsafe_paintable()->for_each_in_subtree_of_type<Painting::Paintable>([&](auto& paintable_box) {
-            if (paintable_box.dom_node()
-                && paintable_box.dom_node()->is_element()
-                && paintable_box.computed_values().content_visibility() == CSS::ContentVisibility::Auto) {
-                paintable_boxes_with_auto_content_visibility.append(paintable_box);
-            }
-            return TraversalDecision::Continue;
-        });
-        unsafe_paintable()->set_paintable_boxes_with_auto_content_visibility(move(paintable_boxes_with_auto_content_visibility));
+        after_layout_commit(LayoutTreeChanged::Yes);
 
         m_layout_root->for_each_in_inclusive_subtree([](auto& node) {
             node.reset_needs_layout_update();
@@ -1983,6 +2237,21 @@ void Document::update_layout(UpdateLayoutReason reason)
     VERIFY(layout_is_up_to_date());
 }
 
+// Collect elements with content-visibility: auto. This is used in the HTML event loop to avoid traversing the whole tree every time.
+void Document::collect_paintable_boxes_with_auto_content_visibility()
+{
+    Vector<WeakPtr<Painting::Paintable>> paintables_with_auto_content_visibility;
+    unsafe_paintable()->for_each_in_subtree_of_type<Painting::Paintable>([&](auto& paintable) {
+        if (paintable.dom_node()
+            && paintable.dom_node()->is_element()
+            && paintable.computed_values().content_visibility() == CSS::ContentVisibility::Auto) {
+            paintables_with_auto_content_visibility.append(paintable);
+        }
+        return TraversalDecision::Continue;
+    });
+    unsafe_paintable()->set_paintable_boxes_with_auto_content_visibility(move(paintables_with_auto_content_visibility));
+}
+
 void Document::clear_devtools_layout_inspection_data()
 {
     clear_grid_highlighted_node(nullptr);
@@ -2009,7 +2278,7 @@ bool Document::layout_is_up_to_date() const
         && !needs_layout_tree_update()
         && !child_needs_layout_tree_update()
         && !needs_full_layout_tree_update()
-        && m_svg_roots_needing_relayout.is_empty();
+        && !m_partial_relayout_invalidation.has_registered_roots();
 }
 
 void Document::update_style_computer_viewport_rect()
@@ -2093,6 +2362,193 @@ void Document::set_needs_animated_style_update()
     page().client().request_frame();
 }
 
+static void rebuild_sticky_insets(Layout::Node const& root)
+{
+    root.for_each_in_inclusive_subtree([&](auto& layout_node) {
+        auto const* node_with_style = as_if<Layout::NodeWithStyle>(layout_node);
+        if (!node_with_style || !node_with_style->is_sticky_position())
+            return TraversalDecision::Continue;
+
+        auto paintable = const_cast<Layout::Node&>(layout_node).paintable();
+        auto* box_paintable = paintable.ptr();
+        if (!box_paintable)
+            return TraversalDecision::Continue;
+
+        // https://drafts.csswg.org/css-position/#insets
+        // For sticky positioned boxes, the inset is instead relative to the relevant scrollport’s size.
+        // Negative values are allowed.
+
+        auto sticky_insets = make<Painting::StickyInsets>();
+        auto const& inset = node_with_style->computed_values().inset();
+
+        auto nearest_scrollable_ancestor = box_paintable->nearest_scrollable_ancestor();
+        CSSPixelSize scrollport_size;
+        if (nearest_scrollable_ancestor)
+            scrollport_size = nearest_scrollable_ancestor->absolute_rect().size();
+
+        if (!inset.top().is_auto())
+            sticky_insets->top = inset.top().to_px_or_zero(scrollport_size.height());
+        if (!inset.right().is_auto())
+            sticky_insets->right = inset.right().to_px_or_zero(scrollport_size.width());
+        if (!inset.bottom().is_auto())
+            sticky_insets->bottom = inset.bottom().to_px_or_zero(scrollport_size.height());
+        if (!inset.left().is_auto())
+            sticky_insets->left = inset.left().to_px_or_zero(scrollport_size.width());
+        box_paintable->set_sticky_insets(move(sticky_insets));
+        return TraversalDecision::Continue;
+    });
+}
+
+void Document::update_scrollable_overflow(UpdateScrollableOverflowMode mode)
+{
+    // For every box that will be re-measured, the overflow data it had before, so the diff below
+    // can tell what actually changed; an empty value means the box's paintable was reset by a
+    // subtree layout commit and the old data is unknown.
+    HashMap<Layout::Box const*, Optional<Painting::Paintable::OverflowData>> old_overflow_data_by_box;
+
+    if (mode == UpdateScrollableOverflowMode::Scheduled) {
+        auto pending_paintables = move(m_paintable_boxes_needing_scrollable_overflow_recalculation);
+        auto needs_full_recalculation = exchange(m_needs_full_scrollable_overflow_recalculation, false);
+        if (pending_paintables.is_empty() && !needs_full_recalculation)
+            return;
+        if (!m_layout_root || !unsafe_paintable())
+            return;
+
+        style_invalidation_counters().scrollable_overflow_recalculations++;
+
+        // Returns false when the box was already recorded, in which case the rest of its
+        // containing block chain has been recorded too.
+        auto record_and_clear_overflow_data = [&](Layout::Box const& box) {
+            auto box_paintable = box.paintable_box();
+            if (!box_paintable)
+                return true;
+            if (old_overflow_data_by_box.contains(&box))
+                return false;
+            old_overflow_data_by_box.set(&box, box_paintable->overflow_data());
+            const_cast<Painting::Paintable&>(*box_paintable).clear_overflow_data();
+            return true;
+        };
+
+        if (needs_full_recalculation) {
+            m_layout_root->for_each_in_inclusive_subtree([&](auto& layout_node) {
+                if (auto const* box = as_if<Layout::Box>(layout_node))
+                    record_and_clear_overflow_data(*box);
+                return TraversalDecision::Continue;
+            });
+        } else {
+            for (auto const& weak_paintable : pending_paintables) {
+                auto paintable = weak_paintable.strong_ref();
+                if (!paintable)
+                    continue;
+                auto const* box = as_if<Layout::Box>(paintable->layout_node());
+                if (!box)
+                    continue;
+                auto box_paintable = box->paintable_box();
+                bool was_reset_by_subtree_layout_commit = box_paintable && !box_paintable->overflow_data().has_value();
+                if (was_reset_by_subtree_layout_commit) {
+                    // The subtree layout commit (partial SVG relayout) reset every paintable in
+                    // this box's subtree, so all of it needs re-measuring.
+                    box->for_each_in_inclusive_subtree([&](auto& layout_node) {
+                        if (auto const* subtree_box = as_if<Layout::Box>(layout_node); subtree_box && subtree_box->paintable_box())
+                            old_overflow_data_by_box.ensure(subtree_box);
+                        return TraversalDecision::Continue;
+                    });
+                }
+                // NB: A box's own scrollable overflow rect does not depend on its own transform; the
+                //     transform is applied by each containing block when uniting the box's contribution.
+                //     Only the containing block chain needs re-measuring.
+                for (auto const* containing_block = box->containing_block(); containing_block; containing_block = containing_block->containing_block()) {
+                    if (!record_and_clear_overflow_data(*containing_block))
+                        break;
+                }
+            }
+        }
+
+        if (old_overflow_data_by_box.is_empty())
+            return;
+    } else {
+        // NB: A full layout re-measures everything from freshly reset paintables, which subsumes any
+        //     pending scheduled recalculation.
+        m_paintable_boxes_needing_scrollable_overflow_recalculation.clear_with_capacity();
+        m_needs_full_scrollable_overflow_recalculation = false;
+    }
+
+    // The scroll offset can become invalid if the scrollable overflow rectangle has changed. For
+    // example, if the scroll container has been scrolled to the very end and then its scrollable
+    // overflow rect becomes smaller, the scroll offset would be out of bounds. Re-applying the
+    // current offset clamps it against the new rect.
+    auto clamp_scroll_offset = [](Painting::Paintable& paintable) {
+        if (!paintable.scroll_offset().is_zero())
+            paintable.set_scroll_offset(paintable.scroll_offset());
+    };
+
+    if (mode == UpdateScrollableOverflowMode::AfterLayout) {
+        // Every paintable was just reset, so this measures the whole tree.
+        auto work = Layout::collect_scrollable_overflow_measurement_work(*m_layout_root);
+        for (auto const* box : work.boxes_to_measure)
+            Layout::measure_scrollable_overflow(*box, work.contained_boxes_map);
+        for (auto const* box : work.boxes_to_measure)
+            clamp_scroll_offset(const_cast<Painting::Paintable&>(*box->paintable_box()));
+        rebuild_sticky_insets(*m_layout_root);
+        m_scrollable_overflow_contained_boxes_from_last_layout = move(work.contained_boxes_map);
+        return;
+    }
+
+    for (auto const& it : old_overflow_data_by_box)
+        Layout::measure_scrollable_overflow(*it.key, m_scrollable_overflow_contained_boxes_from_last_layout);
+
+    bool any_overflow_changed = false;
+    bool any_has_scrollable_overflow_flipped = false;
+    for (auto const& [box, old_overflow_data] : old_overflow_data_by_box) {
+        auto box_paintable = box->paintable_box();
+        if (!box_paintable || !box_paintable->overflow_data().has_value())
+            continue;
+        auto const& new_overflow_data = *box_paintable->overflow_data();
+        bool rect_changed;
+        bool has_scrollable_overflow_flipped;
+        if (old_overflow_data.has_value()) {
+            rect_changed = old_overflow_data->scrollable_overflow_rect != new_overflow_data.scrollable_overflow_rect;
+            has_scrollable_overflow_flipped = old_overflow_data->has_scrollable_overflow != new_overflow_data.has_scrollable_overflow;
+        } else {
+            // The subtree commit that reset this paintable also destroyed the scroll frame indices
+            // and sticky insets of every paintable in the reset subtree, including ones this diff
+            // never visits (such as inline-level sticky elements, whose line paintables are
+            // recreated by every commit), so the scroll frames have to be rebuilt no matter what
+            // this particular box's overflow looks like.
+            rect_changed = true;
+            has_scrollable_overflow_flipped = true;
+        }
+        if (!rect_changed && !has_scrollable_overflow_flipped)
+            continue;
+        any_overflow_changed = true;
+        any_has_scrollable_overflow_flipped |= has_scrollable_overflow_flipped;
+        clamp_scroll_offset(const_cast<Painting::Paintable&>(*box_paintable));
+    }
+
+    // Nothing derived from scrollable overflow needs updating. In particular, this keeps transform
+    // changes that ride the accumulated-visual-context value-update path free of display list
+    // re-recording when the overflow they produce is unchanged.
+    if (!any_overflow_changed)
+        return;
+
+    if (any_has_scrollable_overflow_flipped) {
+        // The set of scroll frames changed, and the accumulated visual context tree embeds scroll frame
+        // indices, so both have to be rebuilt. Sticky insets feed the sticky constraints computed during
+        // scroll frame assignment (and the set of scrollable ancestors they resolve against may have
+        // changed), so rebuild them first.
+        rebuild_sticky_insets(*m_layout_root);
+        unsafe_paintable()->reassign_scroll_frames();
+        set_needs_accumulated_visual_contexts_update(true);
+    } else {
+        // Sticky insets only depend on scrollport geometry and which ancestor is scrollable, neither of
+        // which changes without a flip; the constraints capture the scroll ancestor's scrollable
+        // overflow size though, so they have to be refreshed.
+        unsafe_paintable()->refresh_sticky_constraints();
+    }
+    set_needs_to_record_display_list();
+    m_document->set_needs_repaint();
+}
+
 void Document::update_paint_and_hit_testing_properties_if_needed()
 {
     // NB: Called during paint property resolution.
@@ -2169,7 +2625,7 @@ void Document::obtain_supported_color_schemes()
 
         // 2. For each element in candidate elements:
         auto content = element.attribute(HTML::AttributeNames::content);
-        if (element.name().has_value() && element.name()->equals_ignoring_ascii_case("color-scheme"sv) && content.has_value()) {
+        if (element.name().has_value() && element.name()->equals_ignoring_ascii_case(u"color-scheme"sv) && content.has_value()) {
             // 1. Let parsed be the result of parsing a list of component values given the value of element's content attribute.
             auto context = CSS::Parser::ParsingParams { document() };
             auto parsed = parse_css_value(context, content.value(), CSS::PropertyID::ColorScheme);
@@ -2201,7 +2657,7 @@ void Document::obtain_theme_color()
 
         // 2. For each element in candidate elements:
         auto content = element.attribute(HTML::AttributeNames::content);
-        if (element.name().has_value() && element.name()->equals_ignoring_ascii_case("theme-color"sv) && content.has_value()) {
+        if (element.name().has_value() && element.name()->equals_ignoring_ascii_case(u"theme-color"sv) && content.has_value()) {
             // 1. If element has a media attribute and the value of element's media attribute does not match the environment, then continue.
             auto context = CSS::Parser::ParsingParams { document() };
             auto media = element.attribute(HTML::AttributeNames::media);
@@ -2267,14 +2723,14 @@ void Document::set_highlighted_node(GC::Ptr<Node> node, Optional<CSS::PseudoElem
     if (m_highlighted_node == node && m_highlighted_pseudo_element == pseudo_element)
         return;
 
-    if (auto layout_node = highlighted_layout_node(); layout_node && layout_node->first_paintable())
-        layout_node->first_paintable()->set_needs_repaint();
+    if (auto layout_node = highlighted_layout_node(); layout_node && layout_node->paintable())
+        layout_node->paintable()->set_needs_repaint();
 
     m_highlighted_node = node;
     m_highlighted_pseudo_element = pseudo_element;
 
-    if (auto layout_node = highlighted_layout_node(); layout_node && layout_node->first_paintable())
-        layout_node->first_paintable()->set_needs_repaint();
+    if (auto layout_node = highlighted_layout_node(); layout_node && layout_node->paintable())
+        layout_node->paintable()->set_needs_repaint();
 }
 
 void Document::set_grid_highlighted_node(GC::Ptr<Node> node, Painting::GridInspectorOverlayOptions options)
@@ -2446,7 +2902,7 @@ static CSSPixelPoint hover_event_offset_for_target(Optional<HoverEventData> cons
     if (!layout_node)
         return hover_event_data->viewport_position;
 
-    auto paintable = layout_node->first_paintable();
+    auto paintable = layout_node->paintable();
     if (!paintable)
         return hover_event_data->viewport_position;
 
@@ -2640,9 +3096,9 @@ void Document::set_hovered_node(GC::Ptr<Node> node, Optional<HoverEventData> hov
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
-GC::Ref<NodeList> Document::get_elements_by_name(Utf16String const& name)
+GC::Ref<NodeList> Document::get_elements_by_name(Utf16View name)
 {
-    return LiveNodeList::create(realm(), *this, LiveNodeList::Scope::Descendants, [name](auto const& node) {
+    return LiveNodeList::create(realm(), *this, LiveNodeList::Scope::Descendants, [name = Utf16String::from_utf16(name)](auto const& node) {
         if (!is<HTML::HTMLElement>(node))
             return false;
         return as<HTML::HTMLElement>(node).name() == name;
@@ -2804,7 +3260,7 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString lo
     // 4. Let namespace be the HTML namespace, if this is an HTML document or this’s content type is
     //    "application/xhtml+xml"; otherwise null.
     Optional<Utf16FlyString> namespace_;
-    if (document_type() == Type::HTML || content_type() == "application/xhtml+xml"sv)
+    if (document_type() == Type::HTML || content_type() == u"application/xhtml+xml"sv)
         namespace_ = Namespace::HTML;
 
     // 5. Return the result of creating an element given this, localName, namespace, null, is, true, and registry.
@@ -2877,7 +3333,7 @@ GC::Ref<Range> Document::create_range()
 }
 
 // https://dom.spec.whatwg.org/#dom-document-createevent
-WebIDL::ExceptionOr<GC::Ref<Event>> Document::create_event(StringView interface)
+WebIDL::ExceptionOr<GC::Ref<Event>> Document::create_event(Utf16FlyString const& interface)
 {
     auto& realm = this->realm();
 
@@ -2887,45 +3343,45 @@ WebIDL::ExceptionOr<GC::Ref<Event>> Document::create_event(StringView interface)
 
     // 2. If interface is an ASCII case-insensitive match for any of the strings in the first column in the following table,
     //      then set constructor to the interface in the second column on the same row as the matching string:
-    if (interface.equals_ignoring_ascii_case("beforeunloadevent"sv)) {
-        event = HTML::BeforeUnloadEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("compositionevent"sv)) {
-        event = UIEvents::CompositionEvent::create(realm, String {});
-    } else if (interface.equals_ignoring_ascii_case("customevent"sv)) {
-        event = CustomEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("devicemotionevent"sv)) {
-        event = Event::create(realm, FlyString {}); // FIXME: Create DeviceMotionEvent
-    } else if (interface.equals_ignoring_ascii_case("deviceorientationevent"sv)) {
-        event = Event::create(realm, FlyString {}); // FIXME: Create DeviceOrientationEvent
-    } else if (interface.equals_ignoring_ascii_case("dragevent"sv)) {
-        event = HTML::DragEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("event"sv)
-        || interface.equals_ignoring_ascii_case("events"sv)) {
-        event = Event::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("focusevent"sv)) {
-        event = UIEvents::FocusEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("hashchangeevent"sv)) {
-        event = HTML::HashChangeEvent::create(realm, FlyString {}, {});
-    } else if (interface.equals_ignoring_ascii_case("htmlevents"sv)) {
-        event = Event::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("keyboardevent"sv)) {
-        event = UIEvents::KeyboardEvent::create(realm, String {});
-    } else if (interface.equals_ignoring_ascii_case("messageevent"sv)) {
-        event = HTML::MessageEvent::create(realm, FlyString {}, Bindings::MessageEventInit {});
-    } else if (interface.equals_ignoring_ascii_case("mouseevent"sv)
-        || interface.equals_ignoring_ascii_case("mouseevents"sv)) {
-        event = UIEvents::MouseEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("storageevent"sv)) {
-        event = HTML::StorageEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("svgevents"sv)) {
-        event = Event::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("textevent"sv)) {
-        event = UIEvents::TextEvent::create(realm, FlyString {});
-    } else if (interface.equals_ignoring_ascii_case("touchevent"sv)) {
-        event = Event::create(realm, FlyString {}); // FIXME: Create TouchEvent
-    } else if (interface.equals_ignoring_ascii_case("uievent"sv)
-        || interface.equals_ignoring_ascii_case("uievents"sv)) {
-        event = UIEvents::UIEvent::create(realm, FlyString {});
+    if (interface.equals_ignoring_ascii_case(u"beforeunloadevent"sv)) {
+        event = HTML::BeforeUnloadEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"compositionevent"sv)) {
+        event = UIEvents::CompositionEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"customevent"sv)) {
+        event = CustomEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"devicemotionevent"sv)) {
+        event = Event::create(realm, Utf16FlyString {}); // FIXME: Create DeviceMotionEvent
+    } else if (interface.equals_ignoring_ascii_case(u"deviceorientationevent"sv)) {
+        event = Event::create(realm, Utf16FlyString {}); // FIXME: Create DeviceOrientationEvent
+    } else if (interface.equals_ignoring_ascii_case(u"dragevent"sv)) {
+        event = HTML::DragEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"event"sv)
+        || interface.equals_ignoring_ascii_case(u"events"sv)) {
+        event = Event::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"focusevent"sv)) {
+        event = UIEvents::FocusEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"hashchangeevent"sv)) {
+        event = HTML::HashChangeEvent::create(realm, Utf16FlyString {}, {});
+    } else if (interface.equals_ignoring_ascii_case(u"htmlevents"sv)) {
+        event = Event::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"keyboardevent"sv)) {
+        event = UIEvents::KeyboardEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"messageevent"sv)) {
+        event = HTML::MessageEvent::create(realm, Utf16FlyString {}, Bindings::MessageEventInit {});
+    } else if (interface.equals_ignoring_ascii_case(u"mouseevent"sv)
+        || interface.equals_ignoring_ascii_case(u"mouseevents"sv)) {
+        event = UIEvents::MouseEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"storageevent"sv)) {
+        event = HTML::StorageEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"svgevents"sv)) {
+        event = Event::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"textevent"sv)) {
+        event = UIEvents::TextEvent::create(realm, Utf16FlyString {});
+    } else if (interface.equals_ignoring_ascii_case(u"touchevent"sv)) {
+        event = Event::create(realm, Utf16FlyString {}); // FIXME: Create TouchEvent
+    } else if (interface.equals_ignoring_ascii_case(u"uievent"sv)
+        || interface.equals_ignoring_ascii_case(u"uievents"sv)) {
+        event = UIEvents::UIEvent::create(realm, Utf16FlyString {});
     }
 
     // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
@@ -3140,15 +3596,12 @@ DocumentType const* Document::doctype() const
     return first_child_of_type<DocumentType>();
 }
 
-String const& Document::compat_mode() const
+Utf16FlyString Document::compat_mode() const
 {
-    static String const& back_compat = *new String("BackCompat"_string);
-    static String const& css1_compat = *new String("CSS1Compat"_string);
-
     if (m_quirks_mode == QuirksMode::Yes)
-        return back_compat;
+        return "BackCompat"_utf16_fly_string;
 
-    return css1_compat;
+    return "CSS1Compat"_utf16_fly_string;
 }
 
 void Document::update_active_element()
@@ -3343,7 +3796,7 @@ Document::IndicatedPart Document::determine_the_indicated_part() const
         return Document::TopOfTheDocument {};
 
     // 3. Let potentialIndicatedElement be the result of finding a potential indicated element given document and fragment.
-    auto fragment_as_utf16 = Utf16String::from_utf8(*fragment);
+    auto fragment_as_utf16 = utf16_string_from_url_ascii(*fragment);
     auto* potential_indicated_element = find_a_potential_indicated_element(fragment_as_utf16);
 
     // 4. If potentialIndicatedElement is not null, then return potentialIndicatedElement.
@@ -3362,7 +3815,7 @@ Document::IndicatedPart Document::determine_the_indicated_part() const
         return potential_indicated_element;
 
     // 9. If decodedFragment is an ASCII case-insensitive match for the string top, then return the top of the document.
-    if (decoded_fragment.utf16_view().equals_ignoring_ascii_case("top"sv))
+    if (decoded_fragment.utf16_view().equals_ignoring_ascii_case(u"top"sv))
         return Document::TopOfTheDocument {};
 
     // 10. Return null.
@@ -3370,21 +3823,20 @@ Document::IndicatedPart Document::determine_the_indicated_part() const
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#find-a-potential-indicated-element
-Element* Document::find_a_potential_indicated_element(Utf16String const& fragment) const
+Element* Document::find_a_potential_indicated_element(Utf16View fragment) const
 {
     // To find a potential indicated element given a Document document and a string fragment, run these steps:
-    auto fragment_fly_string = Utf16FlyString::from_utf16(fragment.utf16_view());
 
     // 1. If there is an element in the document tree whose root is document and that has an ID equal to
     //    fragment, then return the first such element in tree order.
-    if (auto element = get_element_by_id(fragment_fly_string))
+    if (auto element = get_element_by_id(fragment))
         return const_cast<Element*>(element.ptr());
 
     // 2. If there is an a element in the document tree whose root is document that has a name attribute
     //    whose value is equal to fragment, then return the first such element in tree order.
     Element* element_with_name = nullptr;
     root().for_each_in_subtree_of_type<Element>([&](Element const& element) {
-        if (element.name() == fragment_fly_string) {
+        if (element.name().has_value() && element.name()->view() == fragment) {
             element_with_name = const_cast<Element*>(&element);
             return TraversalDecision::Break;
         }
@@ -3438,7 +3890,7 @@ void Document::dispatch_events_for_transition(GC::Ref<CSS::CSSTransition> transi
         ActiveTime,
     };
 
-    auto dispatch_event = [&](FlyString const& type, Interval interval) {
+    auto dispatch_event = [&](Utf16FlyString const& type, Interval interval) {
         // The target for a transition event is the transition’s owning element. If there is no owning element,
         // no transition events are dispatched.
         if (!transition->effect() || !transition->owning_element().has_value())
@@ -3475,10 +3927,12 @@ void Document::dispatch_events_for_transition(GC::Ref<CSS::CSSTransition> transi
         event_init.bubbles = true;
         event_init.property_name = transition->transition_property().to_utf16_string();
         event_init.elapsed_time = elapsed_time_output;
-        event_init.pseudo_element = transition->owning_element()->pseudo_element().map([](auto it) {
-                                                                                      return Utf16String::formatted("::{}", CSS::pseudo_element_name(it));
-                                                                                  })
-                                        .value_or({});
+        if (auto pseudo_element = transition->owning_element()->pseudo_element().map([](auto it) {
+                return Utf16String::formatted("::{}", CSS::pseudo_element_name(it));
+            });
+            pseudo_element.has_value()) {
+            event_init.pseudo_element = pseudo_element.release_value();
+        }
 
         auto timeline = transition->timeline();
 
@@ -3567,7 +4021,7 @@ void Document::dispatch_events_for_animation_if_necessary(GC::Ref<Animations::An
     if (!owning_element.has_value())
         return;
 
-    auto dispatch_event = [&](FlyString const& name, Animations::TimeValue elapsed_time) {
+    auto dispatch_event = [&](Utf16FlyString const& name, Animations::TimeValue elapsed_time) {
         double elapsed_time_output;
         switch (elapsed_time.type) {
         case Animations::TimeValue::Type::Milliseconds:
@@ -3583,10 +4037,12 @@ void Document::dispatch_events_for_animation_if_necessary(GC::Ref<Animations::An
         event_init.bubbles = true;
         event_init.animation_name = css_animation.animation_name().to_utf16_string();
         event_init.elapsed_time = elapsed_time_output;
-        event_init.pseudo_element = owning_element->pseudo_element().map([](auto it) {
-                                                                        return Utf16String::formatted("::{}", CSS::pseudo_element_name(it));
-                                                                    })
-                                        .value_or({});
+        if (auto pseudo_element = owning_element->pseudo_element().map([](auto it) {
+                return Utf16String::formatted("::{}", CSS::pseudo_element_name(it));
+            });
+            pseudo_element.has_value()) {
+            event_init.pseudo_element = pseudo_element.release_value();
+        }
 
         auto timeline = animation->timeline();
 
@@ -3741,15 +4197,15 @@ void Document::scroll_to_the_beginning_of_the_document()
         navigable->perform_scroll_of_viewport_scrolling_box({ 0, 0 });
 }
 
-StringView Document::ready_state() const
+Utf16FlyString Document::ready_state() const
 {
     switch (m_readiness) {
     case HTML::DocumentReadyState::Loading:
-        return "loading"sv;
+        return "loading"_utf16_fly_string;
     case HTML::DocumentReadyState::Interactive:
-        return "interactive"sv;
+        return "interactive"_utf16_fly_string;
     case HTML::DocumentReadyState::Complete:
-        return "complete"sv;
+        return "complete"_utf16_fly_string;
     }
     VERIFY_NOT_REACHED();
 }
@@ -3793,7 +4249,7 @@ void Document::update_readiness(HTML::DocumentReadyState readiness_value)
             if (!is_decoded_svg()) {
                 HTML::HTMLLinkElement::load_fallback_favicon_if_needed(*this);
             }
-            navigable->traversable_navigable()->page().client().page_did_finish_loading(url());
+            navigable->traversable_navigable()->page().client().page_did_finish_loading(m_navigation_id, url());
         } else {
             m_needs_to_call_page_did_load = true;
         }
@@ -3806,7 +4262,7 @@ void Document::update_readiness(HTML::DocumentReadyState readiness_value)
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-lastmodified
-String Document::last_modified() const
+Utf16String Document::last_modified() const
 {
     // The lastModified attribute, on getting, must return the date and time of the Document's source file's
     // last modification, in the user's local time zone, in the following format:
@@ -3829,10 +4285,13 @@ String Document::last_modified() const
     // the attribute must return the current date and time in the above format.
     constexpr auto format_string = "%m/%d/%Y %H:%M:%S"sv;
 
-    if (m_last_modified.has_value())
-        return MUST(m_last_modified.value().to_string(format_string));
+    if (m_last_modified.has_value()) {
+        auto last_modified = MUST(m_last_modified.value().to_string(format_string));
+        return Utf16String::from_ascii_without_validation(last_modified.bytes());
+    }
 
-    return MUST(AK::UnixDateTime::now().to_string(format_string));
+    auto now = MUST(AK::UnixDateTime::now().to_string(format_string));
+    return Utf16String::from_ascii_without_validation(now.bytes());
 }
 
 Page& Document::page()
@@ -3916,11 +4375,11 @@ void Document::completely_finish_loading()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie
-WebIDL::ExceptionOr<String> Document::cookie()
+WebIDL::ExceptionOr<Utf16String> Document::cookie()
 {
     // On getting, if the document is a cookie-averse Document object, then the user agent must return the empty string.
     if (is_cookie_averse())
-        return String {};
+        return Utf16String {};
 
     // Otherwise, if the Document's origin is an opaque origin, the user agent must throw a "SecurityError" DOMException.
     if (origin().is_opaque())
@@ -3937,14 +4396,15 @@ WebIDL::ExceptionOr<String> Document::cookie()
 
     if (cookie_version.has_value()) {
         m_cookie_version = *cookie_version;
-        m_cookie = cookie;
+        m_cookie = Utf16String::from_utf8(cookie);
+        return m_cookie;
     }
 
-    return cookie;
+    return Utf16String::from_utf8(cookie);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie
-WebIDL::ExceptionOr<void> Document::set_cookie(StringView cookie_string)
+WebIDL::ExceptionOr<void> Document::set_cookie(Utf16View cookie_string)
 {
     // On setting, if the document is a cookie-averse Document object, then the user agent must do nothing.
     if (is_cookie_averse())
@@ -3956,7 +4416,8 @@ WebIDL::ExceptionOr<void> Document::set_cookie(StringView cookie_string)
 
     // Otherwise, the user agent must act as it would when receiving a set-cookie-string for the document's URL via a
     // "non-HTTP" API, consisting of the new value encoded as UTF-8.
-    if (auto cookie = HTTP::Cookie::parse_cookie(url(), cookie_string); cookie.has_value()) {
+    auto cookie_string_utf8 = TRY_OR_THROW_OOM(vm(), cookie_string.to_utf8());
+    if (auto cookie = HTTP::Cookie::parse_cookie(url(), cookie_string_utf8); cookie.has_value()) {
         page().client().page_did_set_cookie(m_url, cookie.value(), HTTP::Cookie::Source::NonHttp);
         reset_cookie_version();
     }
@@ -3987,7 +4448,7 @@ Utf16String Document::fg_color() const
     return {};
 }
 
-void Document::set_fg_color(Utf16String const& value)
+void Document::set_fg_color(Utf16View value)
 {
     if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
         body_element->set_attribute_value(HTML::AttributeNames::text, value);
@@ -4000,7 +4461,7 @@ Utf16String Document::link_color() const
     return {};
 }
 
-void Document::set_link_color(Utf16String const& value)
+void Document::set_link_color(Utf16View value)
 {
     if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
         body_element->set_attribute_value(HTML::AttributeNames::link, value);
@@ -4013,7 +4474,7 @@ Utf16String Document::vlink_color() const
     return {};
 }
 
-void Document::set_vlink_color(Utf16String const& value)
+void Document::set_vlink_color(Utf16View value)
 {
     if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
         body_element->set_attribute_value(HTML::AttributeNames::vlink, value);
@@ -4026,7 +4487,7 @@ Utf16String Document::alink_color() const
     return {};
 }
 
-void Document::set_alink_color(Utf16String const& value)
+void Document::set_alink_color(Utf16View value)
 {
     if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
         body_element->set_attribute_value(HTML::AttributeNames::alink, value);
@@ -4039,53 +4500,38 @@ Utf16String Document::bg_color() const
     return {};
 }
 
-void Document::set_bg_color(Utf16String const& value)
+void Document::set_bg_color(Utf16View value)
 {
     if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
         body_element->set_attribute_value(HTML::AttributeNames::bgcolor, value);
 }
 
-String Document::dump_dom_tree_as_json() const
+Utf16String Document::dump_dom_tree_as_json() const
 {
     const_cast<Document&>(*this).update_layout(UpdateLayoutReason::InspectDOMTree);
 
-    StringBuilder builder;
+    Utf16StringBuilder builder;
     auto json = MUST(JsonObjectSerializer<>::try_create(builder));
     serialize_tree_as_json(json);
 
     MUST(json.finish());
-    return MUST(builder.to_string());
+    return builder.to_string();
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
 bool Document::has_a_style_sheet_that_is_blocking_scripts() const
 {
     // 1. If document's script-blocking style sheet set is not empty, then return true.
-    if (!m_script_blocking_style_sheet_set.is_empty())
-        return true;
-
-    // 2. If document's node navigable is null, then return false.
-    auto navigable = this->navigable();
-    if (!navigable)
-        return false;
-
-    // 3. Let containerDocument be document's node navigable's container document.
-    auto container_document = navigable->container_document();
-
-    // 4. If containerDocument is non-null and containerDocument's script-blocking style sheet set is not empty, then return true.
-    if (container_document && !container_document->m_script_blocking_style_sheet_set.is_empty())
-        return true;
-
-    // 5. Return false
-    return false;
+    // INTEROP: The spec goes on to also return true when the container document's script-blocking style sheet set is
+    //          non-empty (steps 2-4). No engine implements that fully: Blink and WebKit only ever consult the
+    //          document's own set, and Gecko only consults ancestor documents for parser-blocking scripts, not for
+    //          deferred or module scripts. Blocking child document scripts on the container document's style sheets
+    //          makes iframes needlessly wait for the embedding page's CSS, so match Blink and WebKit by only
+    //          considering our own set.
+    return !m_script_blocking_style_sheet_set.is_empty();
 }
 
-String Document::referrer() const
-{
-    return m_referrer;
-}
-
-void Document::set_referrer(String referrer)
+void Document::set_referrer(Utf16String referrer)
 {
     m_referrer = move(referrer);
 }
@@ -4135,13 +4581,13 @@ bool Document::hidden() const
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-visibilitystate
-StringView Document::visibility_state() const
+Utf16FlyString Document::visibility_state() const
 {
     switch (m_visibility_state) {
     case HTML::VisibilityState::Hidden:
-        return "hidden"sv;
+        return "hidden"_utf16_fly_string;
     case HTML::VisibilityState::Visible:
-        return "visible"sv;
+        return "visible"_utf16_fly_string;
     }
     VERIFY_NOT_REACHED();
 }
@@ -4519,6 +4965,25 @@ void Document::schedule_html_parser_end_check()
         m_html_parser_end_state->schedule_progress_check();
     if (m_parser)
         m_parser->schedule_resume_check();
+
+    // NB: Whatever unblocked this document's load event may also have been the last thing delaying the load event of
+    //     an ancestor document, since NavigableContainer::currently_delays_the_load_event() considers everything that
+    //     delays the load event of a container's active document. Wake ancestor parser end states so they notice.
+    //     This implements the re-evaluation implied by "the end" step 8, which spins the event loop until there is
+    //     nothing that delays the load event in the ancestor's document. Repeated wake-ups within one event loop
+    //     turn coalesce into a single deferred progress check via HTMLParserEndState::m_check_pending.
+    if (auto navigable = this->navigable()) {
+        if (auto container = navigable->container())
+            container->document().schedule_html_parser_end_check();
+    }
+}
+
+void Document::remove_from_script_blocking_style_sheet_set(Element& element)
+{
+    // NB: Removing from the set can unblock this document's parser or parser end state, both of which wait for the
+    //     set to become empty. Always schedule the wake-up here so no removal site can forget it.
+    m_script_blocking_style_sheet_set.remove(element);
+    schedule_html_parser_end_check();
 }
 
 void Document::set_ready_for_post_load_tasks(bool ready)
@@ -4651,21 +5116,21 @@ GC::Ref<HTML::History> Document::history() const
 }
 
 // https://html.spec.whatwg.org/multipage/origin.html#dom-document-domain
-String Document::domain() const
+Utf16String Document::domain() const
 {
     // 1. Let effectiveDomain be this's origin's effective domain.
     auto effective_domain = origin().effective_domain();
 
     // 2. If effectiveDomain is null, then return the empty string.
     if (!effective_domain.has_value())
-        return String {};
+        return Utf16String {};
 
     // 3. Return effectiveDomain, serialized.
-    return effective_domain->serialize();
+    return utf16_string_from_url_ascii(effective_domain->serialize());
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#is-a-registrable-domain-suffix-of-or-is-equal-to
-bool is_a_registrable_domain_suffix_of_or_is_equal_to(StringView host_suffix_string, URL::Host const& original_host)
+bool is_a_registrable_domain_suffix_of_or_is_equal_to(Utf16View host_suffix_string, URL::Host const& original_host)
 {
     // 1. If hostSuffixString is the empty string, then return false.
     if (host_suffix_string.is_empty())
@@ -4678,35 +5143,48 @@ bool is_a_registrable_domain_suffix_of_or_is_equal_to(StringView host_suffix_str
     if (!host_suffix.has_value())
         return false;
 
+    return is_a_registrable_domain_suffix_of_or_is_equal_to(host_suffix.value(), original_host);
+}
+
+static bool ends_with_dot_prefixed_suffix(Utf16View string, Utf16View suffix)
+{
+    if (string.length_in_code_units() <= suffix.length_in_code_units())
+        return false;
+    if (!string.ends_with(suffix))
+        return false;
+    return string.code_unit_at(string.length_in_code_units() - suffix.length_in_code_units() - 1) == '.';
+}
+
+bool is_a_registrable_domain_suffix_of_or_is_equal_to(URL::Host const& host_suffix, URL::Host const& original_host)
+{
     // 4. If hostSuffix does not equal originalHost, then:
-    if (host_suffix.value() != original_host) {
+    if (host_suffix != original_host) {
         // 1. If hostSuffix or originalHost is not a domain, then return false.
         // NOTE: This excludes hosts that are IP addresses.
-        if (!host_suffix->has<String>() || !original_host.has<String>())
+        if (!host_suffix.has<String>() || !original_host.has<String>())
             return false;
-        auto const& host_suffix_string = host_suffix->get<String>();
+        auto const& host_suffix_string = host_suffix.get<String>();
         auto const& original_host_string = original_host.get<String>();
 
         // 2. If hostSuffix, prefixed by U+002E (.), does not match the end of originalHost, then return false.
-        auto prefixed_host_suffix = MUST(String::formatted(".{}", host_suffix_string));
-        if (!original_host_string.ends_with_bytes(prefixed_host_suffix))
+        if (!ends_with_dot_prefixed_suffix(Utf16View { original_host_string.bytes_as_string_view() }, Utf16View { host_suffix_string.bytes_as_string_view() }))
             return false;
 
         // 3. If any of the following are true:
         //     * hostSuffix equals hostSuffix's public suffix; or
         //     * hostSuffix, prefixed by U+002E (.), matches the end of originalHost's public suffix,
         //    then return false. [URL]
-        if (host_suffix_string == host_suffix->public_suffix())
+        if (host_suffix_string == host_suffix.public_suffix())
             return false;
 
         auto original_host_public_suffix = original_host.public_suffix();
         VERIFY(original_host_public_suffix.has_value());
 
-        if (original_host_public_suffix->ends_with_bytes(prefixed_host_suffix))
+        if (ends_with_dot_prefixed_suffix(Utf16View { original_host_public_suffix->bytes_as_string_view() }, Utf16View { host_suffix_string.bytes_as_string_view() }))
             return false;
 
         // 4. Assert: originalHost's public suffix, prefixed by U+002E (.), matches the end of hostSuffix.
-        VERIFY(host_suffix_string.ends_with_bytes(MUST(String::formatted(".{}", *original_host_public_suffix))));
+        VERIFY(ends_with_dot_prefixed_suffix(Utf16View { host_suffix_string.bytes_as_string_view() }, Utf16View { original_host_public_suffix->bytes_as_string_view() }));
     }
 
     // 5. Return true.
@@ -4714,7 +5192,7 @@ bool is_a_registrable_domain_suffix_of_or_is_equal_to(StringView host_suffix_str
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
-WebIDL::ExceptionOr<void> Document::set_domain(String const& domain)
+WebIDL::ExceptionOr<void> Document::set_domain(Utf16View domain)
 {
     auto& realm = this->realm();
 
@@ -4945,7 +5423,7 @@ void Document::run_unloading_cleanup_steps()
     //    If this affected any WebSocket objects, then make document unsalvageable given document and "websocket".
     auto affected_any_web_sockets = window.make_disappear_all_web_sockets();
     if (affected_any_web_sockets == HTML::WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets::Yes)
-        make_unsalvageable("websocket"_string);
+        make_unsalvageable("websocket"_utf16);
 
     // FIXME: 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
 
@@ -5047,7 +5525,7 @@ void Document::destroy()
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-document-unsalvageable
-void Document::make_unsalvageable([[maybe_unused]] String reason)
+void Document::make_unsalvageable([[maybe_unused]] Utf16View reason)
 {
     // FIXME: 1. Let details be a new not restored reason details whose reason is reason.
     // FIXME: 2. Append details to document's bfcache blocking details.
@@ -5106,7 +5584,7 @@ void Document::destroy_a_document_and_its_descendants(GC::Ptr<GC::Function<void(
         // 1. Let reason be a string from user-agent specific blocking reasons. If none apply, then let reason be
         //    "masked".
         // FIXME: user-agent specific blocking reasons.
-        auto reason = "masked"_string;
+        auto reason = "masked"_utf16;
 
         // 2. Make document unsalvageable given document and reason.
         make_unsalvageable(reason);
@@ -5158,22 +5636,38 @@ void Document::destroy_a_document_and_its_descendants(GC::Ptr<GC::Function<void(
     // NB: This is handled by destruction_state.
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
 void Document::abort()
 {
     // 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
-    // FIXME: 2. Cancel any instances of the fetch algorithm in the context of document,
-    //           discarding any tasks queued for them, and discarding any further data received from the network for them.
-    //           If this resulted in any instances of the fetch algorithm being canceled
-    //           or any queued tasks or any network data getting discarded,
-    //           then make document unsalvageable given document and "fetch".
+    // 2. Cancel any instances of the fetch algorithm in the context of document,
+    //    discarding any tasks queued for them, and discarding any further data received from the network for them.
+    //    If this resulted in any instances of the fetch algorithm being canceled
+    //    or any queued tasks or any network data getting discarded,
+    //    then make document unsalvageable given document and "fetch".
+    bool canceled_fetch = false;
+    if (m_ongoing_navigation_fetch_controller && m_ongoing_navigation_fetch_controller->state() == Fetch::Infrastructure::FetchController::State::Ongoing) {
+        m_ongoing_navigation_fetch_controller->stop_fetch();
+        canceled_fetch = true;
+    }
+
+    for (auto& fetch_record : relevant_settings_object().fetch_group()) {
+        auto controller = fetch_record.fetch_controller();
+        if (!controller || controller->state() != Fetch::Infrastructure::FetchController::State::Ongoing)
+            continue;
+        controller->stop_fetch();
+        canceled_fetch = true;
+    }
+
+    if (canceled_fetch)
+        make_unsalvageable("fetch"_utf16);
 
     // 3. If document's during-loading navigation ID for WebDriver BiDi is non-null, then:
     if (m_navigation_id.has_value()) {
-        // 1. FIXME: Invoke WebDriver BiDi navigation aborted with document's node navigable,
-        //           and new WebDriver BiDi navigation status whose whose id is document's navigation id,
-        //           status is "canceled", and url is document's URL.
+        // FIXME: 1. Invoke WebDriver BiDi navigation aborted with document's node navigable and a new WebDriver BiDi
+        //           navigation status whose id is document's during-loading navigation ID for WebDriver BiDi, status
+        //           is "canceled", and url is document's URL.
 
         // 2. Set document's during-loading navigation ID for WebDriver BiDi to null.
         m_navigation_id = {};
@@ -5188,7 +5682,7 @@ void Document::abort()
         parser->abort();
 
         // 3. Make document unsalvageable given document and "parser-aborted".
-        make_unsalvageable("parser-aborted"_string);
+        make_unsalvageable("parser-aborted"_utf16);
     }
 }
 
@@ -5472,11 +5966,11 @@ GC::Ref<DOM::Document> Document::appropriate_template_contents_owner_document()
     return *this;
 }
 
-String Document::dump_accessibility_tree_as_json()
+Utf16String Document::dump_accessibility_tree_as_json()
 {
     update_layout(UpdateLayoutReason::InspectAccessibilityTree);
 
-    StringBuilder builder;
+    Utf16StringBuilder builder;
     auto accessibility_tree = AccessibilityTreeNode::create(this, nullptr);
     build_accessibility_tree(*&accessibility_tree);
     auto json = MUST(JsonObjectSerializer<>::try_create(builder));
@@ -5490,22 +5984,20 @@ String Document::dump_accessibility_tree_as_json()
     }
 
     MUST(json.finish());
-    return MUST(builder.to_string());
+    return builder.to_string();
 }
 
 // https://dom.spec.whatwg.org/#dom-document-createattribute
 WebIDL::ExceptionOr<GC::Ref<Attr>> Document::create_attribute(Utf16FlyString const& local_name)
 {
     // 1. If localName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-    if (!is_valid_attribute_local_name(local_name))
+    if (!is_valid_attribute_local_name(local_name.view()))
         return WebIDL::InvalidCharacterError::create(realm(), "Invalid character in attribute name."_utf16);
 
     // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
     // 3. Return a new attribute whose local name is localName and node document is this.
-    if (is_html_document()) {
-        auto lowercase_local_name = local_name.view().to_ascii_lowercase();
-        return Attr::create(*this, Utf16FlyString::from_utf16(lowercase_local_name.utf16_view()));
-    }
+    if (is_html_document())
+        return Attr::create(*this, local_name.to_ascii_lowercase());
     return Attr::create(*this, local_name);
 }
 
@@ -5547,7 +6039,7 @@ void Document::make_active()
     HTML::relevant_settings_object(window).execution_ready = true;
 
     if (m_needs_to_call_page_did_load) {
-        navigable()->traversable_navigable()->page().client().page_did_finish_loading(url());
+        navigable()->traversable_navigable()->page().client().page_did_finish_loading(m_navigation_id, url());
         m_needs_to_call_page_did_load = false;
     }
 
@@ -5953,9 +6445,16 @@ void Document::start_intersection_observing_a_lazy_loading_element(Element& elem
             return JS::js_undefined();
         });
 
-        // FIXME: The options is an IntersectionObserverInit dictionary with the following dictionary members: «[ "rootMargin" → lazy load root margin ]»
-        // Spec Note: This allows for fetching the image during scrolling, when it does not yet — but is about to — intersect the viewport.
+        // The options is an IntersectionObserverInit dictionary with the following dictionary members:
+        // «[ "scrollMargin" → lazy load scroll margin ]»
+        //
+        // The lazy load scroll margin is an implementation-defined value, but with the following suggestions to consider:
+        // - Set a minimum value that most often results in the resources being loaded before they intersect the viewport
+        //   under normal usage patterns for the given device.
+        //
+        // INTEROP: Use a 100% scroll margin, matching WebKit's conservative fallback.
         auto options = Bindings::IntersectionObserverInit {};
+        options.scroll_margin = "100%"_utf16;
 
         auto wrapped_callback = realm.heap().allocate<WebIDL::CallbackType>(callback, realm);
         m_lazy_load_intersection_observer = IntersectionObserver::IntersectionObserver::construct_impl(realm, wrapped_callback, options).release_value_but_fixme_should_propagate_errors();
@@ -6241,7 +6740,7 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
             Bindings::PopStateEventInit popstate_event_init;
             popstate_event_init.state = history()->unsafe_state();
             auto& relevant_global_object = as<HTML::Window>(HTML::relevant_global_object(*this));
-            auto pop_state_event = HTML::PopStateEvent::create(realm(), "popstate"_fly_string, popstate_event_init);
+            auto pop_state_event = HTML::PopStateEvent::create(realm(), "popstate"_utf16_fly_string, popstate_event_init);
             relevant_global_object.dispatch_event(pop_state_event);
 
             // 4. Restore persisted state given entry.
@@ -6254,9 +6753,9 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
             //    initialized to the serialization of entry's URL.
             if (old_url.fragment() != entry->url().fragment()) {
                 Bindings::HashChangeEventInit hashchange_event_init;
-                hashchange_event_init.old_url = old_url.serialize();
-                hashchange_event_init.new_url = entry->url().serialize();
-                auto hashchange_event = HTML::HashChangeEvent::create(realm(), "hashchange"_fly_string, hashchange_event_init);
+                hashchange_event_init.old_url = utf16_string_from_url_ascii(old_url.serialize());
+                hashchange_event_init.new_url = utf16_string_from_url_ascii(entry->url().serialize());
+                auto hashchange_event = HTML::HashChangeEvent::create(realm(), "hashchange"_utf16_fly_string, hashchange_event_init);
                 HTML::queue_global_task(HTML::Task::Source::DOMManipulation, relevant_global_object, GC::create_function(heap(), [hashchange_event, &relevant_global_object]() {
                     relevant_global_object.dispatch_event(hashchange_event);
                 }));
@@ -6773,7 +7272,7 @@ void Document::element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::E
     }
 }
 
-GC::Ptr<Element> Document::element_by_anchor_name(Utf16FlyString const& name, Node const& querying_node) const
+GC::Ptr<Element> Document::element_by_anchor_name(Utf16FlyString const& name, Node const& querying_node, Function<bool(Element&)> const& is_acceptable) const
 {
     // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
     // If a tree-scoped name is global (such as @font-face names), then when a tree-scoped reference is dereferenced to
@@ -6782,13 +7281,13 @@ GC::Ptr<Element> Document::element_by_anchor_name(Utf16FlyString const& name, No
     // host's node tree (recursively).
     auto const* node = &querying_node;
     while (auto const* shadow_root = as_if<ShadowRoot>(node->root())) {
-        if (auto element = shadow_root->anchor_name_map().element_by_name(name))
+        if (auto element = shadow_root->anchor_name_map().last_element_by_name_matching(name, is_acceptable))
             return element;
         node = shadow_root->host();
         if (!node)
             return {};
     }
-    return m_anchor_name_map.element_by_name(name);
+    return m_anchor_name_map.last_element_by_name_matching(name, is_acceptable);
 }
 
 void Document::add_form_associated_element_with_form_attribute(HTML::FormAssociatedElement& form_associated_element)
@@ -6813,19 +7312,18 @@ void Document::set_design_mode_enabled_state(bool design_mode_enabled)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#making-entire-documents-editable:-the-designmode-idl-attribute
-String Document::design_mode() const
+Utf16FlyString Document::design_mode() const
 {
     // The designMode getter steps are to return "on" if this's design mode enabled is true; otherwise "off".
-    return design_mode_enabled_state() ? "on"_string : "off"_string;
+    return design_mode_enabled_state() ? "on"_utf16_fly_string : "off"_utf16_fly_string;
 }
 
-WebIDL::ExceptionOr<void> Document::set_design_mode(String const& design_mode)
+WebIDL::ExceptionOr<void> Document::set_design_mode(Utf16View design_mode)
 {
     // 1. Let value be the given value, converted to ASCII lowercase.
-    auto value = MUST(design_mode.to_lowercase());
 
     // 2. If value is "on" and this's design mode enabled is false, then:
-    if (value == "on"sv && !m_design_mode_enabled) {
+    if (design_mode.equals_ignoring_ascii_case(u"on"sv) && !m_design_mode_enabled) {
         // 1. Set this's design mode enabled to true.
         set_design_mode_enabled_state(true);
         // 2. Reset this's active range's start and end boundary points to be at the start of this.
@@ -6838,7 +7336,7 @@ WebIDL::ExceptionOr<void> Document::set_design_mode(String const& design_mode)
             HTML::run_focusing_steps(document_element);
     }
     // 3. If value is "off", then set this's design mode enabled to false.
-    else if (value == "off"sv) {
+    else if (design_mode.equals_ignoring_ascii_case(u"off"sv)) {
         set_design_mode_enabled_state(false);
     }
     return {};
@@ -7065,7 +7563,7 @@ Vector<Utf16FlyString> Document::supported_property_names() const
     return result;
 }
 
-static bool is_named_element_with_name(Element const& element, Utf16FlyString const& name)
+static bool is_named_element_with_name(Element const& element, Utf16View name)
 {
     // Named elements with the name name, for the purposes of the above algorithm, are those that are either:
 
@@ -7076,27 +7574,27 @@ static bool is_named_element_with_name(Element const& element, Utf16FlyString co
         || is<HTML::HTMLIFrameElement>(element)
         || is<HTML::HTMLImageElement>(element)
         || (is<HTML::HTMLObjectElement>(element) && is_exposed(element))) {
-        if (element.name() == name)
+        if (element.name().has_value() && element.name()->view() == name)
             return true;
     }
 
     // - Exposed object elements that have an id content attribute whose value is name, or
     if (is<HTML::HTMLObjectElement>(element) && is_exposed(element)) {
-        if (element.id() == name)
+        if (element.id().has_value() && element.id()->view() == name)
             return true;
     }
 
     // - img elements that have an id content attribute whose value is name, and that have a non-empty name content
     //   attribute present also.
     if (is<HTML::HTMLImageElement>(element)) {
-        if (element.id() == name && element.name().has_value())
+        if (element.id().has_value() && element.id()->view() == name && element.name().has_value())
             return true;
     }
 
     return false;
 }
 
-static Vector<GC::Ref<DOM::Element>> named_elements_with_name(Document const& document, Utf16FlyString const& name)
+static Vector<GC::Ref<DOM::Element>> named_elements_with_name(Document const& document, Utf16View name)
 {
     Vector<GC::Ref<DOM::Element>> named_elements;
 
@@ -7113,7 +7611,7 @@ JS::Value Document::named_item_value(Utf16FlyString const& name) const
 {
     // 1. Let elements be the list of named elements with the name name that are in a document tree with the Document as their root.
     // NOTE: There will be at least one such element, since the algorithm would otherwise not have been invoked by Web IDL.
-    auto elements = named_elements_with_name(*this, name);
+    auto elements = named_elements_with_name(*this, name.view());
 
     // 2. If elements has only one element, and that element is an iframe element, and that iframe element's content navigable is not null,
     //    then return the active WindowProxy of the element's content navigable.
@@ -7129,7 +7627,7 @@ JS::Value Document::named_item_value(Utf16FlyString const& name) const
 
     // 4. Otherwise return an HTMLCollection rooted at the Document node, whose filter matches only named elements with the name name.
     return HTMLCollection::create(*const_cast<Document*>(this), HTMLCollection::Scope::Descendants, [name](auto& element) {
-        return is_named_element_with_name(element, name);
+        return is_named_element_with_name(element, name.view());
     });
 }
 
@@ -7349,9 +7847,9 @@ double Document::ensure_element_shared_css_random_base_value(CSS::RandomCachingK
     });
 }
 
-static Optional<CSS::CSSStyleSheet&> find_style_sheet_with_url(String const& url, CSS::CSSStyleSheet& style_sheet)
+static Optional<CSS::CSSStyleSheet&> find_style_sheet_with_url(Utf16View url, CSS::CSSStyleSheet& style_sheet)
 {
-    if (style_sheet.href() == url)
+    if (style_sheet.href_for_bindings() == url)
         return style_sheet;
 
     for (auto& import_rule : style_sheet.import_rules()) {
@@ -7364,7 +7862,7 @@ static Optional<CSS::CSSStyleSheet&> find_style_sheet_with_url(String const& url
     return {};
 }
 
-Optional<String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier const& identifier) const
+Optional<Utf16String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier const& identifier) const
 {
     switch (identifier.type) {
     case CSS::StyleSheetIdentifier::Type::StyleElement:
@@ -7372,11 +7870,11 @@ Optional<String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier cons
             if (auto* node = Node::from_unique_id(*identifier.dom_element_unique_id)) {
                 if (node->is_html_style_element()) {
                     if (auto* sheet = as<HTML::HTMLStyleElement>(*node).sheet())
-                        return sheet->source_text().map([](auto const& source_text) { return source_text.to_utf8(); });
+                        return sheet->source_text();
                 }
                 if (node->is_svg_style_element()) {
                     if (auto* sheet = as<SVG::SVGStyleElement>(*node).sheet())
-                        return sheet->source_text().map([](auto const& source_text) { return source_text.to_utf8(); });
+                        return sheet->source_text();
                 }
             }
         }
@@ -7391,18 +7889,18 @@ Optional<String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier cons
         if (m_style_sheets) {
             for (auto& style_sheet : m_style_sheets->sheets()) {
                 if (auto match = find_style_sheet_with_url(identifier.url.value(), style_sheet); match.has_value())
-                    return match->source_text().map([](auto const& source_text) { return source_text.to_utf8(); });
+                    return match->source_text();
             }
         }
 
         if (m_adopted_style_sheets) {
-            Optional<String> result;
+            Optional<Utf16String> result;
             m_adopted_style_sheets->for_each<CSS::CSSStyleSheet>([&](auto& style_sheet) {
                 if (result.has_value())
                     return;
 
                 if (auto match = find_style_sheet_with_url(identifier.url.value(), style_sheet); match.has_value())
-                    result = match->source_text().map([](auto const& source_text) { return source_text.to_utf8(); });
+                    result = match->source_text();
             });
             return result;
         }
@@ -7410,7 +7908,7 @@ Optional<String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier cons
         return {};
     }
     case CSS::StyleSheetIdentifier::Type::UserAgent:
-        return CSS::StyleComputer::user_agent_style_sheet_source(identifier.url.value());
+        return CSS::StyleComputer::user_agent_style_sheet_source(identifier.url->utf16_view());
     case CSS::StyleSheetIdentifier::Type::UserStyle:
         return page().user_style();
     }
@@ -7535,7 +8033,7 @@ void Document::set_needs_to_refresh_scroll_state(bool b)
         paintable->set_needs_to_refresh_scroll_state(b);
 }
 
-Vector<GC::Root<Range>> Document::find_matching_text(String const& query, CaseSensitivity case_sensitivity)
+Vector<GC::Root<Range>> Document::find_matching_text(Utf16View query, CaseSensitivity case_sensitivity)
 {
     // Ensure the layout tree exists before searching for text matches.
     update_layout(UpdateLayoutReason::DocumentFindMatchingText);
@@ -7547,8 +8045,6 @@ Vector<GC::Root<Range>> Document::find_matching_text(String const& query, CaseSe
     if (text_blocks.is_empty())
         return {};
 
-    auto utf16_query = Utf16String::from_utf8(query);
-
     Vector<GC::Root<Range>> matches;
     for (auto const& text_block : text_blocks) {
         size_t offset = 0;
@@ -7557,8 +8053,8 @@ Vector<GC::Root<Range>> Document::find_matching_text(String const& query, CaseSe
         auto* match_start_position = text_block.positions.data();
         while (true) {
             auto match_index = case_sensitivity == CaseSensitivity::CaseInsensitive
-                ? text_view.find_code_unit_offset_ignoring_case(utf16_query, offset)
-                : text_view.find_code_unit_offset(utf16_query, offset);
+                ? text_view.find_code_unit_offset_ignoring_case(query, offset)
+                : text_view.find_code_unit_offset(query, offset);
             if (!match_index.has_value())
                 break;
 
@@ -7570,19 +8066,19 @@ Vector<GC::Root<Range>> Document::find_matching_text(String const& query, CaseSe
             VERIFY(start_dom_node);
 
             auto* match_end_position = match_start_position;
-            for (; i < text_block.positions.size() - 1 && (match_index.value() + utf16_query.length_in_code_units() > text_block.positions[i + 1].start_offset); ++i)
+            for (; i < text_block.positions.size() - 1 && (match_index.value() + query.length_in_code_units() > text_block.positions[i + 1].start_offset); ++i)
                 match_end_position = &text_block.positions[i + 1];
 
             auto end_dom_node = match_end_position->dom_node.ptr();
             VERIFY(end_dom_node);
-            auto end_position = match_index.value() + utf16_query.length_in_code_units() - match_end_position->start_offset + match_end_position->dom_offset_within_node;
+            auto end_position = match_index.value() + query.length_in_code_units() - match_end_position->start_offset + match_end_position->dom_offset_within_node;
 
             if (&start_dom_node->root() != &end_dom_node->root()
                 || !start_dom_node->is_connected()
                 || !end_dom_node->is_connected()
                 || start_position > start_dom_node->length()
                 || end_position > end_dom_node->length()) {
-                offset = match_index.value() + utf16_query.length_in_code_units() + 1;
+                offset = match_index.value() + query.length_in_code_units() + 1;
                 if (offset >= text_view.length_in_code_units())
                     break;
                 continue;
@@ -7590,7 +8086,7 @@ Vector<GC::Root<Range>> Document::find_matching_text(String const& query, CaseSe
 
             matches.append(Range::create(*start_dom_node, start_position, *end_dom_node, end_position));
             match_start_position = match_end_position;
-            offset = match_index.value() + utf16_query.length_in_code_units() + 1;
+            offset = match_index.value() + query.length_in_code_units() + 1;
             if (offset >= text_view.length_in_code_units())
                 break;
         }
@@ -7636,7 +8132,7 @@ bool Document::is_render_blocked() const
 bool Document::allows_adding_render_blocking_elements() const
 {
     // A document allows adding render-blocking elements if document's content type is "text/html" and the body element of document is null.
-    return content_type() == "text/html" && !body();
+    return content_type() == u"text/html"sv && !body();
 }
 
 void Document::add_render_blocking_element(GC::Ref<Element> element)
@@ -7947,7 +8443,7 @@ void Document::parse_html_from_a_string(Utf16View html)
     // 3. Place html into the input stream for parser. The encoding confidence is irrelevant.
     // FIXME: We don't have the concept of encoding confidence yet.
     auto scripting_mode = is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
-    auto parser = HTML::HTMLParser::create_for_decoded_string(*this, html, scripting_mode, "UTF-8"sv);
+    auto parser = HTML::HTMLParser::create_for_decoded_string(*this, html, scripting_mode, "UTF-8"_utf16);
     parser->set_allow_declarative_shadow_roots(allow_declarative_shadow_roots());
 
     // 4. Start parser and let it run until it has consumed all the characters just inserted into the input stream.
@@ -7967,11 +8463,11 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> Document::parse_html_unsafe(JS::VM&
         HTML::current_global_object(),
         html,
         TrustedTypes::InjectionSink::Document_parseHTMLUnsafe,
-        TrustedTypes::Script.to_string()));
+        TrustedTypes::Script.view()));
 
     // 2. Let document be a new Document, whose content type is "text/html".
     auto document = Document::create(realm);
-    document->set_content_type("text/html"_string);
+    document->set_content_type("text/html"_utf16_fly_string);
 
     // 3. Set document's allow declarative shadow roots to true.
     document->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
@@ -8069,9 +8565,12 @@ Optional<CSSPixelRect> Document::current_caret_rect()
             return to_viewport_rect(*caret_rect);
     }
 
-    // Empty editable elements have no fragments; fall back to the padding-box corner.
+    // Empty editable elements have no fragments; fall back to the caret position for the cursor's child offset
+    // (which accounts for empty lines rendered by <br>), or the padding-box corner.
     if (auto* node_with_style = as_if<Layout::NodeWithStyleAndBoxModelMetrics>(*layout_node)) {
-        auto paintable = node_with_style->first_paintable();
+        auto paintable = node_with_style->paintable();
+        if (auto const* with_lines = as_if<Painting::PaintableWithLines>(paintable.ptr()))
+            return to_viewport_rect(with_lines->caret_rect_for_child_offset(position->offset()));
         if (auto const* box = paintable.ptr()) {
             auto content_box = box->absolute_padding_box_rect();
             return to_viewport_rect(CSSPixelRect { content_box.x(), content_box.y(), 1, node_with_style->computed_values().line_height() });
@@ -8091,18 +8590,25 @@ void Document::reset_cursor_blink_cycle()
 
 void Document::set_cursor_position_needs_repaint()
 {
+    auto repaint_position = [](DOM::Position& position) {
+        auto node = position.node();
+        if (auto* text = as_if<DOM::Text>(*node)) {
+            if (auto* layout_text_node = as_if<Layout::TextNode>(text->unsafe_layout_node()))
+                layout_text_node->set_needs_repaint();
+            return;
+        }
+        node->set_needs_repaint();
+    };
+
     auto position = cursor_position();
-    if (!position)
-        return;
 
-    auto node = position->node();
-    if (auto* text = as_if<DOM::Text>(*node)) {
-        if (auto* layout_text_node = as_if<Layout::TextNode>(text->unsafe_layout_node()))
-            layout_text_node->set_needs_repaint();
-        return;
-    }
+    // NB: Also repaint the node the cursor moved away from, so the old caret disappears.
+    if (m_previously_repainted_cursor_position && (!position || m_previously_repainted_cursor_position->node() != position->node()))
+        repaint_position(*m_previously_repainted_cursor_position);
+    m_previously_repainted_cursor_position = position;
 
-    node->set_needs_repaint();
+    if (position)
+        repaint_position(*position);
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#doc-container-document
@@ -8184,13 +8690,10 @@ void Document::schedule_accumulated_visual_context_value_update(Layout::Node con
         return;
     }
 
-    bool scheduled_any = false;
-    for (auto const& layout_node_paintable : layout_node.paintables()) {
+    if (auto layout_node_paintable = layout_node.paintable()) {
         m_paintable_boxes_needing_visual_context_value_update.append(*layout_node_paintable);
-        scheduled_any = true;
-    }
-    if (scheduled_any)
         set_needs_repaint(InvalidateDisplayList::No);
+    }
 }
 
 void Document::schedule_accumulated_visual_context_value_update(Element& element)
@@ -8200,6 +8703,41 @@ void Document::schedule_accumulated_visual_context_value_update(Element& element
     element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
         if (auto* pseudo_element_layout_node = pseudo_element.unsafe_layout_node())
             schedule_accumulated_visual_context_value_update(*pseudo_element_layout_node);
+    });
+}
+
+void Document::schedule_scrollable_overflow_recalculation(Layout::Node const& layout_node)
+{
+    // SVG layout consumes transforms when computing geometry, so a transform change on SVG content
+    // has to perform layout, matching the behavior of the transform presentation attribute.
+    if (layout_node.is_svg_box()) {
+        const_cast<Layout::Node&>(layout_node).set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
+        return;
+    }
+
+    if (m_needs_full_scrollable_overflow_recalculation)
+        return;
+
+    // NB: Cap the queue in case it's never consumed (e.g. forced style updates in a document that never
+    //     updates layout).
+    static constexpr size_t max_pending_scrollable_overflow_recalculations = 1024;
+    if (m_paintable_boxes_needing_scrollable_overflow_recalculation.size() >= max_pending_scrollable_overflow_recalculations) {
+        m_paintable_boxes_needing_scrollable_overflow_recalculation.clear();
+        m_needs_full_scrollable_overflow_recalculation = true;
+        return;
+    }
+
+    if (auto layout_node_paintable = layout_node.paintable())
+        m_paintable_boxes_needing_scrollable_overflow_recalculation.append(*layout_node_paintable);
+}
+
+void Document::schedule_scrollable_overflow_recalculation(Element& element)
+{
+    if (auto* layout_node = element.unsafe_layout_node())
+        schedule_scrollable_overflow_recalculation(*layout_node);
+    element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
+        if (auto* pseudo_element_layout_node = pseudo_element.unsafe_layout_node())
+            schedule_scrollable_overflow_recalculation(*pseudo_element_layout_node);
     });
 }
 
@@ -8744,18 +9282,18 @@ ElementByIdMap& Document::element_by_id() const
     return *m_element_by_id;
 }
 
-String Document::dump_display_list()
+Utf16String Document::dump_display_list()
 {
     update_layout(UpdateLayoutReason::DumpDisplayList);
 
     auto viewport_paintable = paintable();
     if (!viewport_paintable)
-        return "No paintable"_string;
+        return "No paintable"_utf16;
 
     auto& resource_storage = navigable()->display_list_resource_storage();
     auto display_list = record_display_list(HTML::PaintConfig {}, resource_storage);
     if (!display_list)
-        return "No display list"_string;
+        return "No display list"_utf16;
 
     HashMap<size_t, RefPtr<Painting::Paintable const>> context_id_to_paintable;
     viewport_paintable->for_each_in_inclusive_subtree_of_type<Painting::Paintable>([&](auto const& paintable_box) {
@@ -8833,26 +9371,26 @@ String Document::dump_display_list()
 
     dump_commands(*display_list, 0);
 
-    return builder.to_string_without_validation();
+    return Utf16String::from_utf8_without_validation(builder.string_view());
 }
 
-String Document::dump_stacking_context_tree()
+Utf16String Document::dump_stacking_context_tree()
 {
     update_layout(UpdateLayoutReason::DumpDisplayList);
 
     auto viewport_paintable = paintable();
     if (!viewport_paintable)
-        return "No paintable"_string;
+        return "No paintable"_utf16;
 
     viewport_paintable->build_stacking_context_tree_if_needed();
 
     auto stacking_context = viewport_paintable->stacking_context();
     if (!stacking_context)
-        return "No stacking context"_string;
+        return "No stacking context"_utf16;
 
     StringBuilder builder;
     stacking_context->dump(builder);
-    return builder.to_string_without_validation();
+    return Utf16String::from_utf8_without_validation(builder.string_view());
 }
 
 Optional<Vector<CSS::Parser::ComponentValue>> Document::environment_variable_value(CSS::EnvironmentVariable environment_variable, Span<i32> indices) const
@@ -8903,13 +9441,13 @@ HashMap<Utf16FlyString, CSS::CustomPropertyRegistration>& Document::registered_p
     return m_registered_property_set;
 }
 
-WebIDL::ExceptionOr<GC::Ref<XPath::XPathExpression>> Document::create_expression(String const& expression, GC::Ptr<XPath::XPathNSResolver> resolver)
+WebIDL::ExceptionOr<GC::Ref<XPath::XPathExpression>> Document::create_expression(Utf16View expression, GC::Ptr<XPath::XPathNSResolver> resolver)
 {
     auto& realm = this->realm();
     return XPath::create_expression(realm, expression, resolver);
 }
 
-WebIDL::ExceptionOr<GC::Ref<XPath::XPathResult>> Document::evaluate(String const& expression, DOM::Node const& context_node, GC::Ptr<XPath::XPathNSResolver> resolver, WebIDL::UnsignedShort type, GC::Ptr<XPath::XPathResult> result)
+WebIDL::ExceptionOr<GC::Ref<XPath::XPathResult>> Document::evaluate(Utf16View expression, DOM::Node const& context_node, GC::Ptr<XPath::XPathNSResolver> resolver, WebIDL::UnsignedShort type, GC::Ptr<XPath::XPathResult> result)
 {
     auto& realm = this->realm();
     return XPath::evaluate(realm, expression, context_node, resolver, type, result);
@@ -9066,19 +9604,19 @@ GC::Ref<HTML::DOMStringList> Document::ancestor_origins_list_creation_steps() co
     VERIFY(ancestor_origins.has_value());
 
     // 3. Let output be « ».
-    Vector<String> output;
+    Vector<Utf16String> output;
 
     // 4. For each origin of ancestorOrigins:
     for (auto const& origin : ancestor_origins.value()) {
         // 1. Append the serialization of origin to output.
-        output.append(origin.serialize());
+        output.append(utf16_string_from_url_ascii(origin.serialize()));
     }
 
     // 5. Return a new DOMStringList object whose associated list is output.
     return HTML::DOMStringList::create(realm(), move(output));
 }
 
-StringView to_string(SetNeedsLayoutReason reason)
+Utf16View to_string(SetNeedsLayoutReason reason)
 {
     switch (reason) {
 #define ENUMERATE_SET_NEEDS_LAYOUT_REASON(e) \
@@ -9090,7 +9628,7 @@ StringView to_string(SetNeedsLayoutReason reason)
     VERIFY_NOT_REACHED();
 }
 
-StringView to_string(SetNeedsLayoutTreeUpdateReason reason)
+Utf16View to_string(SetNeedsLayoutTreeUpdateReason reason)
 {
     switch (reason) {
 #define ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASON(e) \
@@ -9102,7 +9640,7 @@ StringView to_string(SetNeedsLayoutTreeUpdateReason reason)
     VERIFY_NOT_REACHED();
 }
 
-StringView to_string(InvalidateLayoutTreeReason reason)
+Utf16View to_string(InvalidateLayoutTreeReason reason)
 {
     switch (reason) {
 #define ENUMERATE_INVALIDATE_LAYOUT_TREE_REASON(e) \
@@ -9114,7 +9652,7 @@ StringView to_string(InvalidateLayoutTreeReason reason)
     VERIFY_NOT_REACHED();
 }
 
-StringView to_string(UpdateLayoutReason reason)
+Utf16View to_string(UpdateLayoutReason reason)
 {
     switch (reason) {
 #define ENUMERATE_UPDATE_LAYOUT_REASON(e) \
@@ -9122,6 +9660,30 @@ StringView to_string(UpdateLayoutReason reason)
         return #e##sv;
         ENUMERATE_UPDATE_LAYOUT_REASONS(ENUMERATE_UPDATE_LAYOUT_REASON)
 #undef ENUMERATE_UPDATE_LAYOUT_REASON
+    }
+    VERIFY_NOT_REACHED();
+}
+
+Utf16View to_string(PartialRelayoutEscapeReason reason)
+{
+    switch (reason) {
+#define ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON(e) \
+    case PartialRelayoutEscapeReason::e:            \
+        return #e##sv;
+        ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASONS(ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON)
+#undef ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON
+    }
+    VERIFY_NOT_REACHED();
+}
+
+Utf16View to_string(PartialRelayoutEscapeClearReason reason)
+{
+    switch (reason) {
+#define ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_CLEAR_REASON(e) \
+    case PartialRelayoutEscapeClearReason::e:             \
+        return #e##sv;
+        ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_CLEAR_REASONS(ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_CLEAR_REASON)
+#undef ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_CLEAR_REASON
     }
     VERIFY_NOT_REACHED();
 }
@@ -9163,13 +9725,11 @@ static bool contains_named_namespace(CSS::SelectorList const& selectors)
     return false;
 }
 
-RefPtr<SelectorQuery const> Document::selector_query_for(StringView selector_text) const
+RefPtr<SelectorQuery const> Document::selector_query_for(Utf16View selector_text) const
 {
     static constexpr size_t MAX_SELECTOR_QUERY_CACHE_SIZE = 512;
 
-    auto selector_text_string = MUST(String::from_utf8(selector_text));
-
-    if (auto it = m_selector_query_cache.find(selector_text_string); it != m_selector_query_cache.end())
+    if (auto it = m_selector_query_cache.find(selector_text); it != m_selector_query_cache.end())
         return it->value;
 
     auto maybe_selectors = parse_selector(CSS::Parser::ParsingParams { *this }, selector_text);
@@ -9185,7 +9745,7 @@ RefPtr<SelectorQuery const> Document::selector_query_for(StringView selector_tex
     if (m_selector_query_cache.size() >= MAX_SELECTOR_QUERY_CACHE_SIZE)
         m_selector_query_cache.remove(m_selector_query_cache.begin());
 
-    m_selector_query_cache.set(selector_text_string, query);
+    m_selector_query_cache.set(Utf16String::from_utf16(selector_text), query);
     return query;
 }
 

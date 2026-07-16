@@ -11,7 +11,6 @@
 #include <AK/TemporaryChange.h>
 #include <LibGfx/Rect.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Layout/InlineNode.h>
 #include <LibWeb/Layout/ReplacedBox.h>
 #include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
@@ -31,9 +30,9 @@ static void paint_node(Paintable const& paintable, DisplayListRecordingContext& 
 {
     TemporaryChange save_nesting_level(context.display_list_recorder().m_save_nesting_level, 0);
 
-    // Text fragments in a PaintableWithLines are content of the block container.
+    // Text fragments are content of the block container (or of a self-painting inline box).
     // They need the descendants' visual context, not the element's own visual context.
-    if (is<PaintableWithLines>(paintable) && phase == PaintPhase::Foreground)
+    if (paintable.foreground_paints_descendant_content() && phase == PaintPhase::Foreground)
         context.display_list_recorder().set_accumulated_visual_context(paintable.accumulated_visual_context_for_descendants_index());
     else
         context.display_list_recorder().set_accumulated_visual_context(paintable.accumulated_visual_context_index());
@@ -126,10 +125,7 @@ static bool establishes_inline_level_painting_context(Paintable const& paintable
 
 static bool is_pure_inline_box(Paintable const& paintable)
 {
-    // NOTE: An InlineNode is never a replaced box and never establishes an inline-level painting
-    //       context (inline-block/inline-table produce a BlockContainer), so only the float and
-    //       positioned checks can vary here.
-    return is<Layout::InlineNode>(paintable.layout_node())
+    return paintable.layout_node().is_fragmented_inline()
         && !paintable.is_floating()
         && !paintable.is_positioned();
 }
@@ -139,11 +135,11 @@ static void paint_inline_level_non_positioned_descendant(DisplayListRecordingCon
     paint_node(paintable, context, PaintPhase::Background);
     paint_node(paintable, context, PaintPhase::Border);
     paint_node(paintable, context, PaintPhase::TableCollapsedBorder);
-    // A pure InlineNode paintable paints its own background/border in the inline-level phase. Its block descendants, if
+    // A pure inline paintable paints its own background/border in the inline-level phase. Its block descendants, if
     // any, are painted by the earlier BackgroundAndBorders descent through pure inline boxes. In today's layout trees,
     // this subtree sweep is a no-op for InlineNodes: it can only find inline children, floats, or positioned boxes,
     // all of which are skipped by the BackgroundAndBorders phase.
-    if (!is<Layout::InlineNode>(paintable.layout_node()))
+    if (!is_pure_inline_box(paintable))
         StackingContext::paint_descendants(context, paintable, StackingContext::StackingContextPaintPhase::BackgroundAndBorders);
 
     // https://drafts.csswg.org/css2/#elaborate-stacking-contexts

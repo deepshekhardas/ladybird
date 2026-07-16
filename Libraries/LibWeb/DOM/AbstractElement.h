@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Utf16String.h>
 #include <LibGC/Cell.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Forward.h>
@@ -57,12 +58,12 @@ public:
     CSS::CountersSet& ensure_counters_set();
     void set_counters_set(OwnPtr<CSS::CountersSet>&&);
 
-    HashMap<Utf16FlyString, GC::Ref<CSS::CSSAnimation>>* css_defined_animations() const;
-    void set_has_css_defined_animations();
+    Vector<GC::Ref<CSS::CSSAnimation>> const* css_defined_animations() const;
+    void set_css_defined_animations(Vector<GC::Ref<CSS::CSSAnimation>>&&);
 
     void visit(GC::Cell::Visitor& visitor) const;
 
-    String debug_description() const;
+    Utf16String debug_description() const;
     bool operator==(AbstractElement const&) const = default;
 
     CSS::StyleScope const& style_scope() const;

@@ -161,7 +161,7 @@ void ViewImplementation::set_favicon(Badge<WebContentClient>, Optional<Gfx::Bitm
         on_favicon_change(favicon);
 }
 
-void ViewImplementation::create_new_process_for_cross_site_navigation(URL::URL const& url, Variant<Empty, String, Web::HTML::POSTResource> document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
+void ViewImplementation::create_new_process_for_cross_site_navigation(URL::URL const& url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
     dump_session_history("before-process-swap"sv);
     m_webdriver_pending_navigation_url = url;
@@ -173,6 +173,7 @@ void ViewImplementation::create_new_process_for_cross_site_navigation(URL::URL c
     }
 
     if (m_client_state.client) {
+        m_client_state.client->async_notify_webdriver_of_window_replacement(m_client_state.page_index);
         m_client_state.client->unregister_view(m_client_state.page_index);
     }
 
@@ -192,6 +193,11 @@ void ViewImplementation::create_new_process_for_cross_site_navigation(URL::URL c
 
     m_should_suppress_history_for_current_load = false;
     m_should_suppress_history_for_next_load = false;
+    set_loading_state(true);
+    m_is_waiting_for_navigation_start = true;
+    m_loading_navigation_id.clear();
+    m_loading_url = url;
+    m_last_stopped_load_url.clear();
     set_url(url);
     if (preparation.should_seed_web_content_before_load)
         seed_web_content_session_history_from_ui_process();
@@ -201,24 +207,35 @@ void ViewImplementation::create_new_process_for_cross_site_navigation(URL::URL c
     dump_session_history("after-process-swap-load"sv);
 }
 
-void ViewImplementation::server_did_paint(Badge<WebContentClient>, i32 bitmap_id, Gfx::IntSize size)
+void ViewImplementation::server_did_paint(Badge<WebContentClient>, i32 bitmap_id, Gfx::IntSize size, Gfx::IntRect damage_rect)
 {
     bool did_swap_bitmap = false;
-    if (m_client_state.back_bitmap.id == bitmap_id) {
+    auto previous_front_bitmap_id = m_client_state.front_bitmap.id;
+    auto bitmap_index = m_client_state.other_bitmaps.find_first_index_if([bitmap_id](auto const& bitmap) { return bitmap_id == bitmap.id; });
+    if (bitmap_index.has_value()) {
         m_client_state.has_usable_bitmap = true;
-        m_client_state.back_bitmap.last_painted_size = size.to_type<Web::DevicePixels>();
-        swap(m_client_state.back_bitmap, m_client_state.front_bitmap);
+        m_client_state.other_bitmaps[*bitmap_index].last_painted_size = size.to_type<Web::DevicePixels>();
+        swap(m_client_state.other_bitmaps[*bitmap_index], m_client_state.front_bitmap);
         m_backup_shared_image_buffer = nullptr;
         did_swap_bitmap = true;
     }
 
-    dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI received presented bitmap {} for page {} size={}x{} did_swap={} front={} back={}",
-        bitmap_id, page_id(), size.width(), size.height(), did_swap_bitmap, m_client_state.front_bitmap.id, m_client_state.back_bitmap.id);
+    dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI received presented bitmap {} for page {} size={}x{} did_swap={} front={}",
+        bitmap_id, page_id(), size.width(), size.height(), did_swap_bitmap, m_client_state.front_bitmap.id);
 
-    client().notify_presented_bitmap_ready_to_paint(page_id(), bitmap_id);
+    auto bitmap_to_release = did_swap_bitmap ? previous_front_bitmap_id : bitmap_id;
+    if (!defer_backing_store_release(bitmap_to_release))
+        release_backing_store(bitmap_to_release);
 
+    if (did_swap_bitmap)
+        did_accept_presented_backing_store(bitmap_id, damage_rect);
     if (did_swap_bitmap && on_ready_to_paint)
         on_ready_to_paint();
+}
+
+void ViewImplementation::release_backing_store(i32 bitmap_id)
+{
+    client().notify_presented_bitmap_ready_to_paint(page_id(), bitmap_id);
 }
 
 void ViewImplementation::set_window_position(Gfx::IntPoint position)
@@ -247,9 +264,14 @@ void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState 
 
 void ViewImplementation::load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
+    set_loading_state(true);
     m_is_showing_crash_page = false;
     m_should_suppress_history_for_current_load = false;
     m_should_suppress_history_for_next_load = false;
+    m_is_waiting_for_navigation_start = true;
+    m_loading_navigation_id.clear();
+    m_loading_url = url;
+    m_last_stopped_load_url.clear();
     auto preparation = m_top_level_traversable.prepare_for_page_load(url, history_handling);
     if (preparation.should_update_navigation_action_state)
         update_navigation_action_state();
@@ -261,6 +283,11 @@ void ViewImplementation::load(URL::URL const& url, Web::Bindings::NavigationHist
 
 void ViewImplementation::load_html(StringView html)
 {
+    set_loading_state(true);
+    m_is_waiting_for_navigation_start = false;
+    m_loading_navigation_id.clear();
+    m_loading_url.clear();
+    m_last_stopped_load_url.clear();
     m_is_showing_crash_page = false;
     m_should_suppress_history_for_current_load = false;
     m_should_suppress_history_for_next_load = false;
@@ -270,6 +297,11 @@ void ViewImplementation::load_html(StringView html)
 
 void ViewImplementation::load_crash_page_html(StringView html, URL::URL const& crashed_url)
 {
+    set_loading_state(true);
+    m_is_waiting_for_navigation_start = false;
+    m_loading_navigation_id.clear();
+    m_loading_url.clear();
+    m_last_stopped_load_url.clear();
     m_is_showing_crash_page = true;
     m_should_suppress_history_for_current_load = true;
     m_should_suppress_history_for_next_load = true;
@@ -291,6 +323,19 @@ void ViewImplementation::load_navigation_error_page(StringView text)
 
 void ViewImplementation::reload()
 {
+    m_history_visit_transition_for_next_load = HistoryVisitTransition::Reload;
+
+    if (m_last_stopped_load_url.has_value()) {
+        // AD-HOC: If a UI-requested navigation was stopped before its document committed, WebContent still considers
+        //         the previous document active. Reissue the stopped URL instead of reloading that previous document.
+        auto url = m_last_stopped_load_url.release_value();
+        load(url, Web::Bindings::NavigationHistoryBehavior::Replace);
+        return;
+    }
+
+    set_loading_state(true);
+    m_is_waiting_for_navigation_start = true;
+    m_loading_navigation_id.clear();
     if (m_is_showing_crash_page) {
         m_is_showing_crash_page = false;
         m_should_suppress_history_for_current_load = false;
@@ -309,6 +354,17 @@ void ViewImplementation::reload()
     client().async_reload(page_id());
 }
 
+void ViewImplementation::stop_loading()
+{
+    if (!m_is_loading)
+        return;
+    m_last_stopped_load_url = m_loading_url;
+    set_loading_state(false);
+    m_is_waiting_for_navigation_start = false;
+    m_loading_navigation_id.clear();
+    client().async_stop_loading(page_id());
+}
+
 HistoryTraversalOutcome ViewImplementation::traverse_the_history_by_delta(
     int delta,
     CheckForCancelation check_for_cancelation,
@@ -322,6 +378,7 @@ HistoryTraversalOutcome ViewImplementation::traverse_the_history_by_delta(
 
     m_should_suppress_history_for_current_load = false;
     m_should_suppress_history_for_next_load = false;
+    m_history_visit_transition_for_next_load = HistoryVisitTransition::Restore;
 
     if (decision.webdriver_pending_navigation_url.has_value()) {
         m_webdriver_pending_navigation_url = *decision.webdriver_pending_navigation_url;
@@ -686,7 +743,7 @@ void ViewImplementation::select_all()
     client().async_select_all(page_id());
 }
 
-void ViewImplementation::find_in_page(String const& query, CaseSensitivity case_sensitivity)
+void ViewImplementation::find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity)
 {
     client().async_find_in_page(page_id(), query, case_sensitivity);
 }
@@ -716,12 +773,12 @@ void ViewImplementation::inspect_storage(Web::StorageAPI::StorageEndpointType st
     client().async_inspect_storage(page_id(), storage_endpoint, request_id);
 }
 
-Optional<StorageSetResult> ViewImplementation::set_session_storage_item(String const& key, String const& value)
+Optional<StorageSetResult> ViewImplementation::set_session_storage_item(Utf16String const& key, Utf16String const& value)
 {
     return client().set_session_storage_item(page_id(), key, value);
 }
 
-Optional<String> ViewImplementation::remove_session_storage_item(String const& key)
+Optional<Utf16String> ViewImplementation::remove_session_storage_item(Utf16String const& key)
 {
     return client().remove_session_storage_item(page_id(), key);
 }
@@ -1110,7 +1167,7 @@ void ViewImplementation::confirm_closed(bool accepted)
     client().async_confirm_closed(page_id(), accepted);
 }
 
-void ViewImplementation::prompt_closed(Optional<String> const& response)
+void ViewImplementation::prompt_closed(Optional<Utf16String> const& response)
 {
     client().async_prompt_closed(page_id(), response);
 }
@@ -1166,6 +1223,16 @@ void ViewImplementation::set_input_method_state(Badge<WebContentClient>, InputMe
 void ViewImplementation::retrieved_clipboard_entries(u64 request_id, ReadonlySpan<Web::Clipboard::SystemClipboardItem> items)
 {
     client().async_retrieved_clipboard_entries(page_id(), request_id, items);
+}
+
+void ViewImplementation::insert_clipboard_entry(Web::Clipboard::SystemClipboardRepresentation entry)
+{
+    Application::the().insert_clipboard_entry(move(entry));
+}
+
+Vector<Web::Clipboard::SystemClipboardRepresentation> ViewImplementation::clipboard_entries() const
+{
+    return Application::the().clipboard_entries();
 }
 
 void ViewImplementation::toggle_page_mute_state()
@@ -1310,20 +1377,29 @@ Gfx::Color ViewImplementation::preferred_canvas_background_color() const
     return m_system_canvas_background_color;
 }
 
-void ViewImplementation::did_allocate_backing_stores(Badge<WebContentClient>, i32 front_bitmap_id, Gfx::SharedImage front_backing_store, i32 back_bitmap_id, Gfx::SharedImage back_backing_store)
+void ViewImplementation::did_allocate_backing_stores(Badge<WebContentClient>, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
-    dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI installing backing stores for page {} front={} back={} had_usable_bitmap={}",
-        page_id(), front_bitmap_id, back_bitmap_id, m_client_state.has_usable_bitmap);
+    VERIFY(bitmap_ids.size() == backing_stores.size());
+    VERIFY(!bitmap_ids.is_empty());
+    dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI installing {} backing stores for page {} had_usable_bitmap={}",
+        backing_stores.size(), page_id(), m_client_state.has_usable_bitmap);
     if (m_client_state.has_usable_bitmap) {
         // NOTE: We keep the outgoing front bitmap as a backup so we have something to paint until we get a new one.
         m_backup_shared_image_buffer = move(m_client_state.front_bitmap.shared_image_buffer);
         m_backup_bitmap_size = m_client_state.front_bitmap.last_painted_size;
     }
     m_client_state.has_usable_bitmap = false;
-    m_client_state.front_bitmap.id = front_bitmap_id;
-    m_client_state.back_bitmap.id = back_bitmap_id;
-    m_client_state.front_bitmap.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::import_from_shared_image(move(front_backing_store)));
-    m_client_state.back_bitmap.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::import_from_shared_image(move(back_backing_store)));
+    m_client_state.front_bitmap.id = bitmap_ids[0];
+    m_client_state.front_bitmap.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::import_from_shared_image(move(backing_stores[0])));
+    m_client_state.other_bitmaps.clear();
+    m_client_state.other_bitmaps.ensure_capacity(backing_stores.size() - 1);
+    for (size_t i = 1; i < backing_stores.size(); ++i) {
+        m_client_state.other_bitmaps.append({
+            .id = bitmap_ids[i],
+            .last_painted_size = {},
+            .shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::import_from_shared_image(move(backing_stores[i]))),
+        });
+    }
 }
 
 void ViewImplementation::update_zoom()
@@ -1405,8 +1481,9 @@ void ViewImplementation::initialize_client(CreateNewClient create_new_client)
         client().async_did_connect_devtools_client(page_id());
 }
 
-void ViewImplementation::did_start_navigation(URL::URL const& url, Variant<Empty, String, Web::HTML::POSTResource> document_resource, bool is_redirect, Web::Bindings::NavigationHistoryBehavior history_handling)
+void ViewImplementation::did_start_navigation(URL::URL const& url, Web::HTML::DocumentResource document_resource, bool is_redirect, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
+    set_loading_state(true);
     if (m_should_suppress_history_for_next_load || m_should_suppress_history_for_current_load)
         return;
 
@@ -1423,6 +1500,7 @@ void ViewImplementation::did_start_navigation(URL::URL const& url, Variant<Empty
 
 bool ViewImplementation::did_cancel_navigation(URL::URL const& url)
 {
+    set_loading_state(false);
     auto result = m_top_level_traversable.did_cancel_navigation(url, m_webdriver_pending_navigation_url.has_value());
     switch (result.status) {
     case NavigationCancelStatus::RestorePendingSessionHistoryNavigation:
@@ -1446,6 +1524,7 @@ bool ViewImplementation::did_cancel_navigation(URL::URL const& url)
 
 void ViewImplementation::did_finish_navigation(URL::URL const& url)
 {
+    set_loading_state(false);
     if (m_webdriver_pending_navigation_url.has_value() && *m_webdriver_pending_navigation_url == url && !m_webdriver_pending_navigation_completes_with_session_history_update)
         complete_webdriver_pending_navigation_if_url_matches(url);
 
@@ -1456,8 +1535,21 @@ void ViewImplementation::did_finish_navigation(URL::URL const& url)
         dump_session_history(*result.dump_reason);
 }
 
+void ViewImplementation::set_loading_state(bool is_loading)
+{
+    if (m_is_loading == is_loading)
+        return;
+    m_is_loading = is_loading;
+    if (on_loading_state_change)
+        on_loading_state_change(is_loading);
+}
+
 bool ViewImplementation::restore_pending_session_history_navigation(StringView reason)
 {
+    Optional<URL::URL> provisional_url;
+    if (auto const& pending_navigation = m_top_level_traversable.pending_session_history_navigation(); pending_navigation.has_value())
+        provisional_url = pending_navigation->url;
+
     auto result = m_top_level_traversable.restore_pending_session_history_navigation();
     if (!result.restored)
         return false;
@@ -1472,7 +1564,18 @@ bool ViewImplementation::restore_pending_session_history_navigation(StringView r
             m_should_suppress_history_for_next_load = false;
             m_webdriver_pending_navigation_url = current_url;
             m_webdriver_pending_navigation_completes_with_session_history_update = true;
-            load_current_session_history_entry_from_ui_process();
+            if (provisional_url.has_value() && SiteIsolationManager::the().navigation_requires_process_swap(*provisional_url, current_url)) {
+                auto load = m_top_level_traversable.prepare_current_session_history_entry_load(current_url);
+                auto view_id = m_view_id;
+                Core::deferred_invoke([view_id, load = move(load)]() mutable {
+                    auto view = ViewImplementation::find_view_by_id(view_id);
+                    if (!view.has_value())
+                        return;
+                    view->create_new_process_for_cross_site_navigation(load.url, move(load.document_resource), load.history_handling);
+                });
+            } else {
+                load_current_session_history_entry_from_ui_process();
+            }
         } else {
             m_webdriver_pending_navigation_url.clear();
             m_webdriver_pending_navigation_completes_with_session_history_update = false;
@@ -1501,6 +1604,9 @@ static Optional<size_t> current_top_level_history_entry_index_for_step(Vector<We
 
 void ViewImplementation::did_start_webdriver_navigation(Badge<WebContentClient>, URL::URL const& url)
 {
+    set_loading_state(true);
+    m_is_waiting_for_navigation_start = true;
+    m_loading_navigation_id.clear();
     m_webdriver_pending_navigation_url = url;
     m_webdriver_pending_navigation_completes_with_session_history_update = false;
 }
@@ -1676,6 +1782,7 @@ void ViewImplementation::seed_web_content_session_history_from_ui_process(AllowC
 
 void ViewImplementation::restore_current_session_history_entry_from_ui_process()
 {
+    m_history_visit_transition_for_next_load = HistoryVisitTransition::Restore;
     m_webdriver_pending_navigation_url = m_url;
     auto should_seed = m_top_level_traversable.prepare_to_restore_current_session_history_entry_from_ui_process();
     if (should_seed)
@@ -1694,6 +1801,13 @@ void ViewImplementation::load_current_session_history_entry_from_ui_process()
 
 void ViewImplementation::load_session_history_traversal_target_from_ui_process(TraversableSessionHistory::TraversalTarget const& target, StringView dump_reason)
 {
+    // NB: Preparing the traversal target clears the pending navigation, so capture whether its provisional
+    //     WebContent process must be replaced before preparing the load.
+    auto should_replace_provisional_web_content_process = false;
+    if (auto const& pending_navigation = m_top_level_traversable.pending_session_history_navigation(); pending_navigation.has_value()) {
+        should_replace_provisional_web_content_process = pending_navigation->web_content_restore_mode == PendingSessionHistoryNavigation::WebContentRestoreMode::RestoreFromUIProcess
+            && SiteIsolationManager::the().navigation_requires_process_swap(m_url, target.target_top_level_entry->url);
+    }
     auto target_url = m_top_level_traversable.prepare_to_load_session_history_traversal_target_from_ui_process(target, m_url);
     update_navigation_action_state();
 
@@ -1704,7 +1818,14 @@ void ViewImplementation::load_session_history_traversal_target_from_ui_process(T
     m_webdriver_pending_navigation_completes_with_session_history_update = true;
     set_url(target_url);
     dump_session_history(dump_reason);
-    load_current_session_history_entry_from_ui_process();
+    // NB: A cross-site provisional navigation has already installed its replacement WebContent process. If Back wins
+    //     the race, load the previous-site traversal target in another correctly isolated process.
+    if (should_replace_provisional_web_content_process) {
+        auto load = m_top_level_traversable.prepare_current_session_history_entry_load(m_url);
+        create_new_process_for_cross_site_navigation(load.url, move(load.document_resource), load.history_handling);
+    } else {
+        load_current_session_history_entry_from_ui_process();
+    }
 }
 
 NonnullRefPtr<Core::Promise<Empty>> ViewImplementation::reset_session_history_for_testing()
@@ -1781,9 +1902,9 @@ void ViewImplementation::did_traverse_the_history_to_step(Badge<WebContentClient
 }
 
 void ViewImplementation::did_check_if_traverse_history_step_is_canceled(
-    Badge<WebContentClient>, u64 request_id, i32 step, bool canceled)
+    Badge<WebContentClient>, u64 request_id, i32 step, Web::HTML::HistoryStepResult result)
 {
-    auto check_result = m_top_level_traversable.did_check_if_traverse_history_step_is_canceled(request_id, step, canceled);
+    auto check_result = m_top_level_traversable.did_check_if_traverse_history_step_is_canceled(request_id, step, result);
     if (check_result.should_update_webdriver_pending_navigation_to_current_url && m_webdriver_pending_navigation_url.has_value())
         m_webdriver_pending_navigation_url = m_url;
     if (check_result.should_reset_webdriver_pending_navigation_completion)
@@ -1793,6 +1914,20 @@ void ViewImplementation::did_check_if_traverse_history_step_is_canceled(
         complete_webdriver_pending_navigation_if_url_matches(m_url);
     if (check_result.should_update_navigation_action_state)
         update_navigation_action_state();
+
+    if (check_result.should_restore_pending_navigation) {
+        // NB: WebContent's stop_loading() does not send did_cancel_loading(), so clear the UI process's loading
+        //     bookkeeping before restoring the pending navigation.
+        set_loading_state(false);
+        m_is_waiting_for_navigation_start = false;
+        m_loading_navigation_id.clear();
+        m_loading_url.clear();
+        auto restored = restore_pending_session_history_navigation(check_result.dump_reason);
+        VERIFY(restored);
+        if (check_result.on_cancelation_check_complete)
+            check_result.on_cancelation_check_complete(move(check_result.outcome));
+        return;
+    }
 
     if (check_result.target.has_value()) {
         if (check_result.on_cancelation_check_complete)
@@ -1874,6 +2009,9 @@ void ViewImplementation::dump_session_history(StringView reason, SessionHistoryD
 
 void ViewImplementation::handle_web_content_process_crash(LoadErrorPage load_error_page)
 {
+    set_loading_state(false);
+    m_is_waiting_for_navigation_start = false;
+    m_loading_navigation_id.clear();
     auto const headless_mode = Application::browser_options().headless_mode.has_value();
 
     if (!headless_mode) {
@@ -1959,7 +2097,12 @@ void ViewImplementation::autoplay_settings_changed()
     if (web_content_options.enable_autoplay == EnableAutoplay::Yes)
         policy = Web::HTML::AutoplayPolicy::AllowAudioAndVideo;
 
-    client().async_set_autoplay_settings(page_id(), policy, autoplay_settings.site_filters.values());
+    Vector<Utf16String> allowlist;
+    allowlist.ensure_capacity(autoplay_settings.site_filters.size());
+    for (auto const& site_filter : autoplay_settings.site_filters)
+        allowlist.unchecked_append(Utf16String::from_utf8(site_filter));
+
+    client().async_set_autoplay_settings(page_id(), policy, move(allowlist));
 }
 
 void ViewImplementation::global_privacy_control_changed()
