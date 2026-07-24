@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<script src="include.js"></script>
+<script>
+    // Regression test for a problem where the parser computed every append-style insertion location by counting the
+    // parent’s children. That's an O(children) sibling-list walk, so inserting N flat siblings performed O(N^2) sibling
+    // hops overall. A previous test was racy because it tried catching the regression through timing measurement. This
+    // test instead doesn't rely on timing at all. Rather, it uses internals.childListWalkSteps() to deterministically
+    // report the exact hop count — and ensure that's remained linear, and not instead gone quadratic.
+    const siblingCount = 5000;
+    const stepsBefore = internals.childListWalkSteps();
+    document.write("<span></span>".repeat(siblingCount) + "<span>PASS</span>");
+    const walkSteps = internals.childListWalkSteps() - stepsBefore;
+
+    test(() => {
+        println(document.getElementsByTagName("span").item(siblingCount).textContent);
+
+        // A regressed parser counting children once per appended sibling will do at least siblingCount^2/2 (12 million)
+        // hops here; but appending in O(1) will do ~0. The bound is linear in siblingCount, and sits far from both.
+        const bound = 10 * siblingCount;
+        if (walkSteps <= bound)
+            println("parser child-list walk steps stayed linear");
+        else
+            println(`parser child-list walk steps grew superlinearly: ${walkSteps} hops for ${siblingCount} siblings (bound ${bound})`);
+    });
+</script>
